@@ -46,17 +46,54 @@
 
 ;;; Format marker
 
-(def format-marker-key
-  "A single 0xFF byte, which no key encoder can produce: v2 tags are all >= 0x21
-   and a v2 store key opens with the tuple tag 0x2A, while v1 keys open with a
-   small buffer type tag. So this cannot collide with a user key in either
-   format."
-  (byte-array [(unchecked-byte 0xFF)]))
+(def ^:const reserved-tag
+  "First byte of every key this store reserves for itself.
+
+   0xFF exceeds every type tag (all >= 0x21) and every store key opens with the
+   tuple tag 0x2A, so nothing a user key can encode to lands in this space. A
+   whole prefix rather than a single key, so later internals -- a sequence
+   counter, a pin table -- get somewhere to live without another format bump."
+  0xFF)
+
+(def reserved-lower-bound
+  "Exclusive upper bound for user data: the bare 0xFF byte.
+
+   Sorts BELOW every reserved key, since a prefix sorts below what extends it.
+   An unbounded scan ends here, which excludes the whole reserved space at zero
+   per-entry cost."
+  (byte-array [(unchecked-byte reserved-tag)]))
+
+(def format-marker-key  (byte-array [(unchecked-byte reserved-tag) (unchecked-byte 0x00)]))
+(def sequence-key       (byte-array [(unchecked-byte reserved-tag) (unchecked-byte 0x01)]))
 
 (def ^:const current-format-version 2)
 
-(defn- marker-key? [^bytes kb]
-  (and (= 1 (alength kb)) (= 0xFF (bit-and (aget kb 0) 0xff))))
+(defn- reserved-key? [^bytes kb]
+  (and (pos? (alength kb)) (= reserved-tag (bit-and (aget kb 0) 0xff))))
+
+(defn- ->u64 ^bytes [^long v]
+  (.array (.putLong (java.nio.ByteBuffer/allocate 8) v)))
+
+(defn- u64-> ^long [^bytes bs]
+  (.getLong (java.nio.ByteBuffer/wrap bs)))
+
+(defn next-sequence!
+  "Allocate the next store sequence, inside the caller's write transaction.
+
+   A COUNTER, NOT A CLOCK. The sequence becomes part of a versioned key, so a
+   clock would be data loss twice over: two writes to one key in the same
+   millisecond would produce the identical LMDB key and the second would
+   silently overwrite the first, and across processes a skewed or NTP-stepped
+   clock could write a later value at an earlier position, which `-get` would
+   then never return.
+
+   Atomic because LMDB has exactly one writer and this read-modify-write runs
+   inside that writer's transaction."
+  ^long [txn]
+  (let [cur (if-let [bs (n/get-in-txn txn sequence-key)] (u64-> bs) 0)
+        nxt (inc cur)]
+    (n/put-in-txn txn sequence-key (->u64 nxt))
+    nxt))
 
 (defn- read-format-marker [env]
   (when-let [bs (n/lmdb-get env format-marker-key)]
@@ -367,7 +404,7 @@
                         ;; The format marker is not a user key and no key
                         ;; decoder can parse it -- skip before decoding, not
                         ;; after. Same hook the :append-log filter below uses.
-                        (remove marker-key?)
+                        (remove reserved-key?)
                         (map (fn [^bytes kb]
                                (let [key (decode-key key-format kb)
                                      ;; Only decode metadata, skip the value blob for efficiency
@@ -753,11 +790,9 @@
 (defn- make-range [^LMDBStore store spec values? decode-entry what]
   (assert-ordered! store what)
   (let [[start end] (range-bounds spec)
-        ;; An unbounded scan stops BEFORE the format marker rather than
-        ;; filtering it out per entry. The marker is a lone 0xFF and every store
-        ;; key opens with the tuple tag 0x2A, so it sorts last in the keyspace
-        ;; and an exclusive end bound of 0xFF excludes it and nothing else.
-        end (or end format-marker-key)
+        ;; An unbounded scan stops BEFORE the reserved space rather than
+        ;; filtering per entry -- see `reserved-lower-bound`.
+        end (or end reserved-lower-bound)
         kf (:key-format store)
         ;; Pushed down to the cursor: a key the predicate rejects never has its
         ;; value copied out of the mapping, let alone decoded.

@@ -160,8 +160,67 @@
           (try
             (is (= ["" "a" "aa" "aaa" "ab" "b" "z" "zz"]
                    (->> (n/lmdb-keys env)
-                        (remove #(= 1 (alength ^bytes %)))
+                        ;; skip the reserved 0xFF space, not "short keys"
+                        (remove #(= 0xFF (bit-and (aget ^bytes % 0) 0xff)))
                         (mapv kk/store-key->user-key)))
                 "byte order == value order, so \"z\" no longer sorts after \"aa\"")
             (finally (n/close-env env))))
+        (finally (delete-dir (File. path)))))))
+
+;;; Reserved keyspace and the store sequence (mode B groundwork)
+
+(deftest reserved-keys-are-invisible
+  (testing "everything under the 0xFF prefix is store-internal and must not
+            surface as a user key"
+    (let [path (tmp-path)]
+      (try
+        (let [store (s/connect-store path)]
+          (try
+            (k/assoc store :a 1 {:sync? true})
+            ;; allocate a sequence, so the counter key exists alongside the marker
+            (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))
+            (is (= [:a] (map :key (k/keys store {:sync? true}))))
+            (is (= [:a] (vec (s/scan-keys store))))
+            (finally (s/release-store store))))
+        (let [env (n/open-env path {})]
+          (try
+            (is (= 3 (count (n/lmdb-keys env)))
+                "one user key plus the marker and the sequence counter")
+            (finally (n/close-env env))))
+        (finally (delete-dir (File. path)))))))
+
+(deftest sequence-is-monotonic-and-durable
+  (let [path (tmp-path)]
+    (try
+      (let [store (s/connect-store path)]
+        (try
+          (is (= [1 2 3] (vec (for [_ (range 3)]
+                                (n/with-write-txn [txn (:env store)]
+                                  (s/next-sequence! txn))))))
+          (finally (s/release-store store))))
+      (testing "and it resumes after reopen rather than restarting"
+        (let [store (s/connect-store path)]
+          (try
+            (is (= 4 (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))))
+            (finally (s/release-store store)))))
+      (finally (delete-dir (File. path))))))
+
+(deftest sequence-never-repeats-under-concurrency
+  (testing "a repeat would mean two versions colliding on one key -- the exact
+            failure a wall clock would cause"
+    (let [path (tmp-path)]
+      (try
+        (let [store (s/connect-store path)]
+          (try
+            (let [results (->> (range 8)
+                               (map (fn [_] (future
+                                              (doall (for [_ (range 25)]
+                                                       (n/with-write-txn [txn (:env store)]
+                                                         (s/next-sequence! txn)))))))
+                               doall
+                               (mapcat deref))]
+              (is (= 200 (count results)))
+              (is (apply distinct? results) "no sequence may be handed out twice")
+              (is (= (set (range 1 201)) (set results)) "and none may be skipped"))
+            (finally (s/release-store store))))
         (finally (delete-dir (File. path)))))))
