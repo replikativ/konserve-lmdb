@@ -561,6 +561,19 @@
            ~data-val-sym (mem/alloc-instance MDB_val ~arena-sym)]
        ~@body)))
 
+(defn empty-db?
+  "Is the database empty? A cursor step to the first entry, so this is O(1)
+   rather than the O(n) `lmdb-keys` would cost to answer the same question."
+  [env]
+  (with-read-txn [txn env]
+    (with-cursor [cur txn]
+      (with-cursor-scope [ar kv dv]
+        (let [rc (mdb-cursor-get cur kv dv MDB_FIRST)]
+          (cond
+            (zero? rc)          false
+            (= rc MDB_NOTFOUND) true
+            :else               (do (check-rc rc "mdb_cursor_get") true)))))))
+
 (defn cursor-get!
   "Move `cursor` by `op`, returning true if positioned and false on MDB_NOTFOUND.
 

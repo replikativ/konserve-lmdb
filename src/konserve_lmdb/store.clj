@@ -11,6 +11,8 @@
             [konserve.store :as store]
             [konserve-lmdb.native :as n]
             [konserve-lmdb.buffer :as buf]
+            [konserve-lmdb.keys :as kk]
+            [replikativ.logging :as log]
             [boring.core :as boring]
             [boring.mmap :as bmm]
             [superv.async :refer [go-try-]])
@@ -20,17 +22,90 @@
 
 (set! *warn-on-reflection* true)
 
-;;; Key encoding - use our fast buffer encoder
+;;; Key encoding
+;;;
+;;; Dispatched on the store's format, because it is not migratable per blob the
+;;; way values are. A value's format is discoverable from its first byte, but
+;;; you cannot dispatch on a key you have not found yet, and a v1 key and a v2
+;;; key are both just bytes -- so a store is entirely one or the other, decided
+;;; once at connect from the format marker.
 
 (defn- encode-key
-  "Encode store key to bytes for LMDB."
-  ^bytes [key]
-  (buf/encode key))
+  "Encode a store key to bytes."
+  ^bytes [key-format key]
+  (if (identical? :v1 key-format)
+    (buf/encode key)
+    (kk/store-key key)))
 
 (defn- decode-key
-  "Decode bytes to store key."
-  [^bytes key-bytes]
-  (buf/decode key-bytes))
+  "Decode bytes back to a store key."
+  [key-format ^bytes key-bytes]
+  (if (identical? :v1 key-format)
+    (buf/decode key-bytes)
+    (kk/store-key->user-key key-bytes)))
+
+;;; Format marker
+
+(def format-marker-key
+  "A single 0xFF byte, which no key encoder can produce: v2 tags are all >= 0x21
+   and a v2 store key opens with the tuple tag 0x2A, while v1 keys open with a
+   small buffer type tag. So this cannot collide with a user key in either
+   format."
+  (byte-array [(unchecked-byte 0xFF)]))
+
+(def ^:const current-format-version 2)
+
+(defn- marker-key? [^bytes kb]
+  (and (= 1 (alength kb)) (= 0xFF (bit-and (aget kb 0) 0xff))))
+
+(defn- read-format-marker [env]
+  (when-let [bs (n/lmdb-get env format-marker-key)]
+    (boring/decode bs)))
+
+(defn- detect-format!
+  "Decide a store's key format, writing the marker for a store that has none
+   and no data yet.
+
+   Absent marker plus existing data means a v1 store: WARN, KEEP WORKING, DO NOT
+   REFUSE. Refusing on upgrade breaks a running system for something that is not
+   a correctness problem, and a store that worked yesterday should still work
+   after a version bump. `:format` forces the decision either way."
+  [env path requested]
+  (let [marker (read-format-marker env)
+        detected (cond
+                   marker                (:format-version marker)
+                   (n/empty-db? env)     :new
+                   :else                 1)]
+    (when (and (= requested :v2) (= detected 1))
+      (throw (ex-info (str "Store at " path " uses format v1, but :format :v2 was "
+                           "requested. Migrate it, or drop the :format option to "
+                           "open it as v1.")
+                      {:type :store-configuration-error :backend "konserve-lmdb"
+                       :path path})))
+    (cond
+      (= detected :new)
+      (do (n/lmdb-put env format-marker-key
+                      (boring/encode {:format-version current-format-version}))
+          :v2)
+
+      (= detected 1)
+      (do (when-not (= requested :v1)
+            (log/warn (str "konserve-lmdb: store at " path " uses format v1. "
+                           "Keys are not order-preserving, so range and prefix "
+                           "scans are unavailable. Migrate with "
+                           "(konserve-lmdb.migrate/migrate-store! \"" path "\" "
+                           "\"<new-path>\" opts). v1 support will be removed in "
+                           "a future release.")))
+          :v1)
+
+      (= detected current-format-version) :v2
+
+      :else
+      (throw (ex-info (str "Store at " path " declares format version " detected
+                           ", which this version of konserve-lmdb does not "
+                           "understand. Upgrade konserve-lmdb.")
+                      {:type :store-configuration-error :backend "konserve-lmdb"
+                       :path path :format-version detected})))))
 
 ;;; Helper for registry-aware encode/decode
 
@@ -148,17 +223,17 @@
 ;;; Store record
 
 (defrecord LMDBStore [env ^String path locks write-hooks type-handlers
-                      registry index]
+                      registry index key-format]
   p/PEDNKeyValueStore
   (-exists? [_ key opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (some? (n/lmdb-get env (encode-key key))))))
+                 (some? (n/lmdb-get env (encode-key key-format key))))))
 
   (-get-meta [this key opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (when-let [data-bytes (n/lmdb-get env (encode-key key))]
+                 (when-let [data-bytes (n/lmdb-get env (encode-key key-format key))]
                    (:meta (store-decode this data-bytes))))))
 
   (-get-in [this key-vec not-found opts]
@@ -166,7 +241,7 @@
                 (go-try-
                  (let [key (first key-vec)
                        path (rest key-vec)]
-                   (if-let [data-bytes (n/lmdb-get env (encode-key key))]
+                   (if-let [data-bytes (n/lmdb-get env (encode-key key-format key))]
                      (let [data (store-decode this data-bytes)]
                        ;; Check for Direct API data (missing :meta key)
                        (when-not (contains? data :meta)
@@ -185,7 +260,7 @@
                 (go-try-
                  (let [key (first key-vec)
                        path (rest key-vec)
-                       key-bytes (encode-key key)
+                       key-bytes (encode-key key-format key)
                        decode-fn (make-buf-decode-fn this)]
                    (n/with-write-txn [txn env]
                      (let [old-data (n/get-decode-in-txn txn key-bytes decode-fn)
@@ -208,7 +283,7 @@
                 (go-try-
                  (let [key (first key-vec)
                        path (rest key-vec)
-                       key-bytes (encode-key key)
+                       key-bytes (encode-key key-format key)
                        decode-fn (make-buf-decode-fn this)]
                    (n/with-write-txn [txn env]
                      (let [old-data (n/get-decode-in-txn txn key-bytes decode-fn)
@@ -231,7 +306,7 @@
   (-dissoc [_ key opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (n/lmdb-del env (encode-key key)))))
+                 (n/lmdb-del env (encode-key key-format key)))))
 
   p/PMultiKeySupport
   (-supports-multi-key? [_] true)
@@ -241,7 +316,7 @@
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
                  (reduce (fn [acc key]
-                           (if-let [data-bytes (n/lmdb-get env (encode-key key))]
+                           (if-let [data-bytes (n/lmdb-get env (encode-key key-format key))]
                              (assoc acc key (:value (store-decode this data-bytes)))
                              acc))
                          {}
@@ -251,7 +326,7 @@
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
                  (let [kv-pairs (mapv (fn [[key val]]
-                                        (let [key-bytes (encode-key key)
+                                        (let [key-bytes (encode-key key-format key)
                                               old-data (when-let [bs (n/lmdb-get env key-bytes)]
                                                          (store-decode this bs))
                                               old-meta (:meta old-data)
@@ -270,7 +345,7 @@
   (-multi-dissoc [_ keys opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (let [key-bytes-vec (mapv encode-key keys)
+                 (let [key-bytes-vec (mapv #(encode-key key-format %) keys)
                        results (n/lmdb-multi-del env key-bytes-vec)]
                    ;; Map back to original keys
                    (into {} (map-indexed (fn [i key]
@@ -283,8 +358,12 @@
                 (go-try-
                  (let [all-keys (n/lmdb-keys env)]
                    (->> all-keys
+                        ;; The format marker is not a user key and no key
+                        ;; decoder can parse it -- skip before decoding, not
+                        ;; after. Same hook the :append-log filter below uses.
+                        (remove marker-key?)
                         (map (fn [^bytes kb]
-                               (let [key (decode-key kb)
+                               (let [key (decode-key key-format kb)
                                      ;; Only decode metadata, skip the value blob for efficiency
                                      ;; This is much faster for GC enumeration with large values
                                      meta (when-let [bs (n/lmdb-get env kb)]
@@ -303,7 +382,7 @@
   (-bget [this key locked-cb opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (when-let [data-bytes (n/lmdb-get env (encode-key key))]
+                 (when-let [data-bytes (n/lmdb-get env (encode-key key-format key))]
                    (let [data (store-decode this data-bytes)
                          value (:value data)]
                      (when (bytes? value)
@@ -314,7 +393,7 @@
     ;; Uses write transaction for atomic read-modify-write (for metadata)
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (let [key-bytes (encode-key key)
+                 (let [key-bytes (encode-key key-format key)
                        ;; Convert various input types to byte array
                        ^bytes bytes-val (cond
                                           (bytes? val) val
@@ -392,7 +471,7 @@
 
      ;; With NORDAHEAD flag for large datasets:
      (def store (connect-store \"/tmp/big-store\" :flags n/MDB_NORDAHEAD))"
-  [path & {:keys [map-size flags type-handlers registry index] :as params
+  [path & {:keys [map-size flags type-handlers registry index format] :as params
            :or {map-size +default-map-size+
                 flags 0}}]
   ;; REFUSED, not ignored. This store bypasses DefaultStore entirely and uses
@@ -432,10 +511,11 @@
     (let [env (n/open-env path :map-size map-size :flags flags)
           ;; Legacy buffer-format handlers. Kept because blobs written before
           ;; this store spoke boring are still on disk and still decode.
-          handlers (or type-handlers (buf/create-handler-registry [] {}))]
+          handlers (or type-handlers (buf/create-handler-registry [] {}))
       ;; locks is always nil - we use LMDB transactions for atomicity
       ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
-      (->LMDBStore env path nil (atom {}) handlers registry index))))
+          key-format (detect-format! env path format)]
+      (->LMDBStore env path nil (atom {}) handlers registry index key-format))))
 
 (defn release-store
   "Release/close the LMDB store."
@@ -475,7 +555,7 @@
   "Value bytes at `key`, or nil. Returns a copy, not a view into the mmap --
    the mapping is only valid inside a transaction."
   ^bytes [^LMDBStore store key]
-  (n/lmdb-get (:env store) (encode-key key)))
+  (n/lmdb-get (:env store) (encode-key (:key-format store) key)))
 
 (defn get-decode
   "Zero-copy read: `decode-fn` is called with a ByteBuffer over LMDB's own
@@ -484,26 +564,27 @@
    The buffer is NOT valid after this returns, so decode-fn must consume it
    rather than retain it."
   [^LMDBStore store key decode-fn]
-  (n/lmdb-get-decode (:env store) (encode-key key) decode-fn))
+  (n/lmdb-get-decode (:env store) (encode-key (:key-format store) key) decode-fn))
 
 (defn put
   "Store `value-bytes` at `key`. Returns the bytes."
   [^LMDBStore store key ^bytes value-bytes]
-  (n/lmdb-put (:env store) (encode-key key) value-bytes)
+  (n/lmdb-put (:env store) (encode-key (:key-format store) key) value-bytes)
   value-bytes)
 
 (defn del
   "Delete key. Returns true if key existed."
   [^LMDBStore store key]
-  (n/lmdb-del (:env store) (encode-key key)))
+  (n/lmdb-del (:env store) (encode-key (:key-format store) key)))
 
 (defn multi-get
   "Get multiple values in a single transaction. Returns {key value-bytes},
    omitting keys that are absent."
   [^LMDBStore store keys]
-  (let [env (:env store)]
+  (let [env (:env store)
+        key-format (:key-format store)]
     (reduce (fn [acc key]
-              (if-let [data-bytes (n/lmdb-get env (encode-key key))]
+              (if-let [data-bytes (n/lmdb-get env (encode-key key-format key))]
                 (assoc acc key data-bytes)
                 acc))
             {}
@@ -512,10 +593,11 @@
 (defn multi-put
   "Store multiple [key value-bytes] pairs in a single transaction."
   [^LMDBStore store kvs]
-  (n/lmdb-multi-put (:env store)
-                    (mapv (fn [[key ^bytes value-bytes]]
-                            [(encode-key key) value-bytes])
-                          kvs))
+  (let [key-format (:key-format store)]
+    (n/lmdb-multi-put (:env store)
+                      (mapv (fn [[key ^bytes value-bytes]]
+                              [(encode-key key-format key) value-bytes])
+                            kvs)))
   kvs)
 
 (defn delete-store

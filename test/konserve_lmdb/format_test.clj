@@ -1,0 +1,167 @@
+(ns konserve-lmdb.format-test
+  "Format-version detection and the v1 compatibility path."
+  (:require [clojure.test :refer [deftest testing is]]
+            [konserve.core :as k]
+            [konserve-lmdb.store :as s]
+            [konserve-lmdb.native :as n]
+            [konserve-lmdb.buffer :as buf]
+            [konserve-lmdb.keys :as kk]
+            [boring.core :as boring])
+  (:import [java.io File]
+           [java.util UUID]))
+
+(defn- tmp-path [] (str "/tmp/klmdb-fmt-" (UUID/randomUUID)))
+
+(defn- delete-dir [^File dir]
+  (when (.exists dir)
+    (doseq [^File f (.listFiles dir)] (.delete f))
+    (.delete dir)))
+
+(defn- make-v1-store!
+  "A store as it existed before format v2: v1-encoded keys, no marker."
+  [path entries]
+  (.mkdirs (File. ^String path))
+  (let [env (n/open-env path {})]
+    (try
+      (doseq [[k v] entries]
+        (n/lmdb-put env (buf/encode k)
+                    (buf/encode {:meta {:key k :type :edn} :value v})))
+      (finally (n/close-env env)))))
+
+(deftest new-store-is-v2-and-marked
+  (let [path (tmp-path)]
+    (try
+      (let [store (s/connect-store path)]
+        (try
+          (is (= :v2 (:key-format store)))
+          (k/assoc store :a 1 {:sync? true})
+          (is (= 1 (k/get store :a nil {:sync? true})))
+          (finally (s/release-store store))))
+      (testing "the marker survives and the store reopens as v2"
+        (let [store (s/connect-store path)]
+          (try
+            (is (= :v2 (:key-format store)))
+            (is (= 1 (k/get store :a nil {:sync? true})))
+            (finally (s/release-store store)))))
+      (finally (delete-dir (File. path))))))
+
+(deftest new-store-writes-v2-key-bytes
+  (testing "assert on the BYTES, not on the config -- a key-format field that
+            is not actually reaching the encoder looks identical from outside"
+    (let [path (tmp-path)]
+      (try
+        (let [store (s/connect-store path)]
+          (try
+            (k/assoc store :some-key 1 {:sync? true})
+            (finally (s/release-store store))))
+        (let [env (n/open-env path {})]
+          (try
+            (let [raw (set (map vec (n/lmdb-keys env)))]
+              (is (contains? raw (vec (kk/store-key :some-key)))
+                  "the stored key must be the v2 encoding")
+              (is (not (contains? raw (vec (buf/encode :some-key))))
+                  "and must NOT be the v1 encoding"))
+            (finally (n/close-env env))))
+        (finally (delete-dir (File. path)))))))
+
+(deftest marker-is-not-a-user-key
+  (let [path (tmp-path)]
+    (try
+      (let [store (s/connect-store path)]
+        (try
+          (k/assoc store :a 1 {:sync? true})
+          (k/assoc store :b 2 {:sync? true})
+          (is (= #{:a :b} (set (map :key (k/keys store {:sync? true}))))
+              "the format marker must not surface through -keys")
+          (finally (s/release-store store))))
+      (finally (delete-dir (File. path))))))
+
+(deftest existing-v1-store-keeps-working
+  (testing "WARN, KEEP WORKING, DO NOT REFUSE -- a store that worked before the
+            version bump must still work after it"
+    (let [path (tmp-path)]
+      (try
+        (make-v1-store! path {:old {:written "before"}})
+        (let [store (s/connect-store path)]
+          (try
+            (is (= :v1 (:key-format store)))
+            (is (= {:written "before"} (k/get store :old nil {:sync? true})))
+            (is (= #{:old} (set (map :key (k/keys store {:sync? true})))))
+            (testing "and it stays v1 for writes, so keys remain findable"
+              (k/assoc store :new {:written "after"} {:sync? true})
+              (is (= {:written "after"} (k/get store :new nil {:sync? true}))))
+            (finally (s/release-store store))))
+        (finally (delete-dir (File. path)))))))
+
+(deftest v1-store-is-not-silently-upgraded
+  (testing "an in-place key migration is impossible -- v1 and v2 keys are both
+            just bytes with no discriminator -- so connect must not attempt one"
+    (let [path (tmp-path)]
+      (try
+        (make-v1-store! path {:old 1})
+        (let [store (s/connect-store path)]
+          (try
+            (k/assoc store :new 2 {:sync? true})
+            (finally (s/release-store store))))
+        (let [env (n/open-env path {})]
+          (try
+            (let [raw (set (map vec (n/lmdb-keys env)))]
+              (is (contains? raw (vec (buf/encode :new)))
+                  "a write to a v1 store must use v1 key bytes")
+              (is (not (contains? raw (vec (kk/store-key :new))))))
+            (finally (n/close-env env))))
+        (finally (delete-dir (File. path)))))))
+
+(deftest format-option-forces-v2
+  (let [path (tmp-path)]
+    (try
+      (make-v1-store! path {:old 1})
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"format v1"
+                            (s/connect-store path :format :v2))
+          "deployments that need the ordering guarantee can demand it")
+      (finally (delete-dir (File. path))))))
+
+(deftest format-option-accepts-v1
+  (testing ":format :v1 opens a v1 store without the warning"
+    (let [path (tmp-path)]
+      (try
+        (make-v1-store! path {:old 1})
+        (let [store (s/connect-store path :format :v1)]
+          (try
+            (is (= :v1 (:key-format store)))
+            (is (= 1 (k/get store :old nil {:sync? true})))
+            (finally (s/release-store store))))
+        (finally (delete-dir (File. path)))))))
+
+(deftest unknown-future-version-is-refused
+  (testing "a store written by a newer konserve-lmdb must not be opened and
+            misread -- that would corrupt it"
+    (let [path (tmp-path)]
+      (try
+        (.mkdirs (File. ^String path))
+        (let [env (n/open-env path {})]
+          (try
+            (n/lmdb-put env s/format-marker-key (boring/encode {:format-version 99}))
+            (finally (n/close-env env))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not.*understand"
+                              (s/connect-store path)))
+        (finally (delete-dir (File. path)))))))
+
+(deftest v2-keys-are-ordered-in-a-real-store
+  (testing "the point of the whole change: LMDB now stores keys in value order"
+    (let [path (tmp-path)]
+      (try
+        (let [store (s/connect-store path)]
+          (try
+            (doseq [k (shuffle ["z" "aa" "a" "b" "zz" "ab" "" "aaa"])]
+              (k/assoc store k 1 {:sync? true}))
+            (finally (s/release-store store))))
+        (let [env (n/open-env path {})]
+          (try
+            (is (= ["" "a" "aa" "aaa" "ab" "b" "z" "zz"]
+                   (->> (n/lmdb-keys env)
+                        (remove #(= 1 (alength ^bytes %)))
+                        (mapv kk/store-key->user-key)))
+                "byte order == value order, so \"z\" no longer sorts after \"aa\"")
+            (finally (n/close-env env))))
+        (finally (delete-dir (File. path)))))))
