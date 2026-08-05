@@ -316,3 +316,53 @@
             (try (is (true? (:versioned? store)))
                  (finally (s/release-store store)))))
         (finally (delete-dir (File. path)))))))
+
+;;; Regressions found by stress testing
+
+(deftest scan-dedupes-versions
+  (testing "scan/scan-keys must dedupe too, not just -keys. Stress testing
+            found 396 keys where 360 were written -- the 36 rewrites each
+            showed up twice."
+    (with-vstore [store]
+      (doseq [i (range 20)] (k/assoc store i {:v i} {:sync? true}))
+      (doseq [i (range 0 20 3)] (k/assoc store i {:v i :again true} {:sync? true}))
+      (is (= 20 (count (s/scan-keys store))) "each key exactly once")
+      (is (= 20 (count (s/scan store))))
+      (is (= (vec (range 20)) (vec (s/scan-keys store))))
+      (testing "and the surviving entry is the NEWEST version"
+        (is (every? (fn [[k v]] (= (boolean (:again v)) (zero? (mod k 3))))
+                    (s/scan store)))))))
+
+(deftest scan-dedupes-across-chunk-boundaries
+  (testing "a version group can straddle a chunk edge, so the dedupe has to run
+            over the flattened seq rather than per chunk"
+    (with-vstore [store]
+      (doseq [i (range 40)] (k/assoc store i i {:sync? true}))
+      (doseq [i (range 40)] (k/assoc store i (* 10 i) {:sync? true}))
+      (doseq [c [1 2 3 7 39 40 41 80]]
+        (let [ks (vec (s/scan-keys store {:chunk-size c}))]
+          (is (= (vec (range 40)) ks) (str "chunk-size " c)))))))
+
+(deftest scan-hides-tombstoned-keys
+  (with-vstore [store]
+    (doseq [i (range 10)] (k/assoc store i i {:sync? true}))
+    (doseq [i (range 0 10 2)] (k/dissoc store i {:sync? true}))
+    (is (= [1 3 5 7 9] (vec (s/scan-keys store))))
+    (is (= [1 3 5 7 9] (mapv first (s/scan store))))
+    (is (= 5 (count (s/scan-keys store))) "count agrees with seq")
+    (is (= 25 (reduce + 0 (map second (s/scan store)))) "reduce agrees too")))
+
+(deftest with-pin-binds-the-sequence-not-the-id
+  (testing "as-of takes a sequence. Binding the registry id reads naturally and
+            is wrong: as-of would look up version 0 and silently find nothing."
+    (with-vstore [store]
+      (k/assoc store :a {:gen 0} {:sync? true})
+      (let [at (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))
+            reg (v/pin-registry)]
+        (dotimes [g 5] (k/assoc store :a {:gen (inc g)} {:sync? true}))
+        (v/with-pin [pin reg at]
+          (is (= at pin) "the bound value IS the sequence")
+          (v/gc! (:env store) reg
+                 (n/with-write-txn [txn (:env store)] (s/next-sequence! txn)))
+          (is (some? (v/as-of (:env store) :a pin))
+              "and it is directly usable as an as-of bound after GC"))))))

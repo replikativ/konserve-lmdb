@@ -795,6 +795,19 @@
                                  (assoc opts :end last-key)
                                  (assoc opts :start (n/key-successor last-key))))))))))
 
+(defn- dedupe-versions
+  "Newest entry per key, tombstoned keys dropped.
+
+   Correct across chunk boundaries because it runs over the FLATTENED entry
+   seq, not per chunk: versions of a key are contiguous, so one partition-by
+   groups them wherever the chunk edges fall."
+  [entries]
+  (->> entries
+       (partition-by (fn [[kb _]]
+                       (vec (kk/group-prefix (kk/store-key->user-key kb)))))
+       (map last)
+       (remove (fn [[_ vb]] (v/tombstone? vb)))))
+
 (deftype Range [env opts decode-entry]
   ;; Seqable AND IReduceInit, rather than a `scan` function plus a parallel
   ;; `reduce-range` function. Implementing the interfaces is what makes the
@@ -811,13 +824,21 @@
   ;; be closed; chunking avoids both, at the cost of not being a consistent
   ;; snapshot.
   clojure.lang.Seqable
-  (seq [_] (seq (map decode-entry (scan-entries env opts))))
+  (seq [_]
+    (seq (map decode-entry
+              (cond-> (scan-entries env opts)
+                (:dedupe? opts) dedupe-versions))))
 
   ;; The reduce path never builds the seq: it folds each chunk as it arrives, so
   ;; a reduction over a million entries allocates one chunk at a time.
   clojure.lang.IReduceInit
-  (reduce [_ f init]
-    (let [{:keys [chunk-size reverse?]} opts]
+  (reduce [this f init]
+    (if (:dedupe? opts)
+      ;; A version group can straddle a chunk boundary, so the chunk-at-a-time
+      ;; fold cannot dedupe on its own. Versioned ranges give up that
+      ;; optimisation for correctness.
+      (reduce f init (seq this))
+      (let [{:keys [chunk-size reverse?]} opts]
       (loop [o opts acc init]
         (let [batch (n/scan-chunk env (assoc o :limit chunk-size))]
           (if (empty? batch)
@@ -841,7 +862,7 @@
                   (recur (if reverse?
                            (assoc o :end last-key)
                            (assoc o :start (n/key-successor last-key)))
-                         acc')))))))))
+                         acc'))))))))))
 
   ;; Counted because `count` on an otherwise collection-like thing throwing
   ;; UnsupportedOperationException is a papercut on undamaged data -- the same
@@ -851,8 +872,10 @@
   ;; database range means walking it; there is no stored total. It walks KEYS
   ;; ONLY even on an entry range, so it never touches a value page.
   clojure.lang.Counted
-  (count [_]
-    (let [{:keys [chunk-size reverse?]} opts]
+  (count [this]
+    (if (:dedupe? opts)
+      (count (seq this))
+      (let [{:keys [chunk-size reverse?]} opts]
       (loop [o (assoc opts :values? false) n 0]
         (let [batch (n/scan-chunk env (assoc o :limit chunk-size))
               n' (+ n (count batch))]
@@ -862,7 +885,7 @@
               (recur (if reverse?
                        (assoc o :end last-key)
                        (assoc o :start (n/key-successor last-key)))
-                     n')))))))
+                     n'))))))))
 
   clojure.lang.Sequential
 
@@ -882,8 +905,14 @@
         ;; value copied out of the mapping, let alone decoded.
         key-pred (when-let [kp (:key-pred spec)]
                    (fn [kb] (kp (decode-key kf kb))))
+        versioned? (boolean (:versioned? store))
         r (->Range (:env store)
-                   {:start start :end end :values? values?
+                   {:start start :end end
+                    ;; Versioned key-only scans must still read values: a
+                    ;; tombstone IS a zero-length value, and there is no way to
+                    ;; tell "deleted" from "not requested" without looking.
+                    :values? (or values? versioned?)
+                    :dedupe? versioned?
                     :reverse? (boolean (:reverse? spec))
                     :key-pred key-pred
                     :chunk-size (:chunk-size spec default-chunk-size)}

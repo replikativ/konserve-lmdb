@@ -99,15 +99,21 @@
     (if (empty? live) current-seq (min current-seq (apply min (vals live))))))
 
 (defmacro with-pin
-  "Hold a pin for the body, releasing it even on exception.
+  "Hold a pin for the body, binding `sym` to the pinned SEQUENCE.
 
-   Use this rather than pin!/unpin! by hand -- a pin leaked on a non-local exit
+   The sequence is what you pass to `as-of`, so that is what this binds; the
+   registry id used to release it stays internal. Binding the id instead reads
+   naturally and is wrong -- `(as-of env k pin)` would then look up version 0
+   and silently find nothing, which is how this was originally written.
+
+   Use this rather than pin!/unpin! by hand: a pin leaked on a non-local exit
    stalls the watermark permanently, and since LMDB never returns space to the
    OS, that is an unrecoverable disk commitment rather than a slow leak."
   [[sym registry current-seq] & body]
   `(let [reg# ~registry
-         ~sym (pin! reg# ~current-seq)]
-     (try ~@body (finally (unpin! reg# ~sym)))))
+         ~sym ~current-seq
+         id# (pin! reg# ~sym)]
+     (try ~@body (finally (unpin! reg# id#)))))
 
 ;;; Reads
 
