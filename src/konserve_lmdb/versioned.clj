@@ -68,52 +68,97 @@
 ;;; than half-done, because a registry that silently misses pins deletes data
 ;;; under a live reader.
 
-(defn pin-registry [] (atom {:next 0 :live (sorted-map)}))
+(defrecord Pin [registry id ^long seq expires-at])
 
-(defn pin!
-  "Take a pin at the store's current sequence. Release it with `unpin!`.
+(defn pin-registry
+  "A registry of live pins.
 
-   The sequence is read and the pin registered under ONE swap, not two steps.
-   Between reading a sequence and registering it, GC could run, see an empty
-   registry, and collect exactly the versions the pin was about to protect."
-  [registry ^long current-seq]
-  (let [id (:next (swap! registry
-                         (fn [{:keys [next live]}]
-                           {:next (inc next)
-                            :live (assoc live next current-seq)})))]
-    (dec id)))
+   `:max-pin-age-ms` bounds how long a pin can hold the watermark. Without it a
+   pin leaked on a crash or a non-local exit stalls collection FOREVER, and
+   because LMDB never returns space to the OS that is an unrecoverable disk
+   commitment rather than a slow leak. With it, an expired pin stops holding the
+   watermark AND stops being usable -- see `check-pin!`. Expiring silently while
+   still answering reads would serve post-GC state as though it were consistent,
+   which is worse than either failure alone."
+  ([] (pin-registry {}))
+  ([{:keys [max-pin-age-ms]}]
+   (atom {:next 0 :live {} :max-age max-pin-age-ms})))
 
-(defn unpin! [registry id]
+(defn- now-ms ^long [] (System/currentTimeMillis))
+
+(defn ^:no-doc -pin!
+  "Implementation detail of `with-pin`; a macro cannot expand to a private var.
+
+   Do not call directly -- use `with-pin`. A pin released by hand is a pin that
+   eventually is not, and a leaked one stalls collection permanently."
+  ^Pin [registry ^long current-seq]
+  (let [max-age (:max-age @registry)
+        expires (when max-age (+ (now-ms) (long max-age)))
+        id (:next (swap! registry
+                         (fn [{:keys [next live] :as r}]
+                           (assoc r
+                                  :next (inc next)
+                                  :live (assoc live next {:seq current-seq
+                                                          :expires-at expires})))))]
+    (->Pin registry (dec id) current-seq expires)))
+
+(defn ^:no-doc -unpin! [registry id]
   (swap! registry update :live dissoc id)
   nil)
 
-(defn watermark
-  "The oldest sequence any live pin might still read, or `current-seq` when no
-   pin is live.
+(defn expired?
+  "Has this pin outlived its lease?"
+  [{:keys [expires-at]}]
+  (boolean (and expires-at (> (now-ms) (long expires-at)))))
 
-   NEVER +infinity when the registry is empty: a pin taken while GC is running
-   is at or above `current-seq`, so bounding by it keeps that pin safe without
-   needing the registry to have seen it yet."
+(defn check-pin!
+  "Throw if `p` has expired. Called by every pinned read, so an expired pin
+   FAILS LOUDLY instead of quietly returning state GC may already have
+   collected."
+  [p]
+  (when (and (instance? Pin p) (expired? p))
+    (throw (ex-info (str "Pin at sequence " (:seq p) " has expired; GC may "
+                         "already have collected what it protected. Take a new "
+                         "pin and retry, or raise :max-pin-age-ms.")
+                    {:type :konserve-lmdb/pin-expired :sequence (:seq p)})))
+  p)
+
+(defn pin-seq
+  "The sequence a pin (or a bare number) refers to."
+  ^long [p]
+  (if (instance? Pin p) (:seq p) (long p)))
+
+(defn watermark
+  "The oldest sequence any live, unexpired pin might still read, or
+   `current-seq` when none is live.
+
+   NEVER +infinity on an empty registry: a pin taken while GC is running is at
+   or above `current-seq`, so bounding by it keeps that pin safe without the
+   registry having seen it yet.
+
+   Expired pins are skipped, which is what stops one leaked pin from freezing
+   collection permanently."
   ^long [registry ^long current-seq]
-  (let [live (:live @registry)]
-    (if (empty? live) current-seq (min current-seq (apply min (vals live))))))
+  (let [live (->> (vals (:live @registry))
+                  (remove #(when-let [e (:expires-at %)] (> (now-ms) (long e))))
+                  (map :seq))]
+    (if (empty? live) current-seq (min current-seq (apply min live)))))
 
 (defmacro with-pin
-  "Hold a pin for the body, binding `sym` to the pinned SEQUENCE.
+  "Hold a pin for the body, binding `sym` to a `Pin`.
 
-   The sequence is what you pass to `as-of`, so that is what this binds; the
-   registry id used to release it stays internal. Binding the id instead reads
-   naturally and is wrong -- `(as-of env k pin)` would then look up version 0
-   and silently find nothing, which is how this was originally written.
+   A Pin is accepted anywhere a sequence is, and carries its lease so a pinned
+   read can refuse to answer once it has expired. Binding the registry id
+   instead reads naturally and is wrong: `(as-of env k pin)` would look up
+   version 0 and silently find nothing.
 
-   Use this rather than pin!/unpin! by hand: a pin leaked on a non-local exit
-   stalls the watermark permanently, and since LMDB never returns space to the
-   OS, that is an unrecoverable disk commitment rather than a slow leak."
+   Use this rather than -pin!/-unpin!, which are marked no-doc for that reason: a pin
+   leaked on a non-local exit stalls the watermark, and LMDB never returns space
+   to the OS."
   [[sym registry current-seq] & body]
   `(let [reg# ~registry
-         ~sym ~current-seq
-         id# (pin! reg# ~sym)]
-     (try ~@body (finally (unpin! reg# id#)))))
+         ~sym (-pin! reg# ~current-seq)]
+     (try ~@body (finally (-unpin! reg# (:id ~sym))))))
 
 ;;; Reads
 
@@ -142,8 +187,9 @@
    version exactly AT `pin` is included. Bounding by the bare version key would
    implement `newest < pin` while GC protects `newest <= pin`, and GC would then
    collect exactly the version this read wants."
-  [env k ^long pin]
-  (first (group-scan env k (kk/pin-seek-key k pin) 1 true)))
+  [env k pin]
+  (check-pin! pin)
+  (first (group-scan env k (kk/pin-seek-key k (pin-seq pin)) 1 true)))
 
 (defn history
   "Every version of `k`, newest first, as `[sequence value-bytes]`. A tombstone
@@ -186,14 +232,16 @@
   ^bytes [^bytes kb]
   (kk/group-prefix (kk/store-key->user-key kb)))
 
-(defn- collectable
-  "Store keys to delete from one key's version group, given watermark `w`.
+(defn- group-verdict
+  "What to collect from one key's version group, given watermark `w`.
+
+   Returns `{:victims [...] :whole-group? bool :newest key-bytes}`.
 
    The rule, and each clause is a defect that showed up when it was missing:
 
      * Delete every version strictly older than the newest version <= w. A live
        pin is at or above w, so the version it reads is at or after that anchor.
-     * NO version <= w means delete NOTHING. Falling back to 'keep the newest'
+     * NO version <= w means delete NOTHING. Falling back to `keep the newest`
        would let a pin below every version see a value where it correctly saw
        absence -- a phantom read, not a stale one.
      * If the newest version overall is a tombstone at or below w, the whole
@@ -201,66 +249,158 @@
        the version prefix would leave that entry behind and the deleted key
        would rise from the dead holding its pre-migration value."
   [entries ^long w]
-  (let [;; entries are [store-key seq-or-nil value] oldest first; nil seq is the
-        ;; mode-A entry, which sorts first and is version -infinity
+  (let [entries (vec entries)
         newest (peek entries)
         anchor-idx (loop [i (dec (count entries))]
                      (cond
                        (neg? i) nil
-                       (let [s (second (nth entries i))]
-                         (or (nil? s) (<= (long s) w))) i
-                       :else (recur (dec i))))]
+                       (let [sq (second (nth entries i))]
+                         (or (nil? sq) (<= (long sq) w))) i
+                       :else (recur (dec i))))
+        base {:newest (first newest)}]
     (cond
-      (nil? anchor-idx) []
+      (nil? anchor-idx) (assoc base :victims [] :whole-group? false)
+
       (and (tombstone? (nth newest 2))
-           (let [s (second newest)] (and s (<= (long s) w))))
-      (mapv first entries)
-      :else (mapv first (subvec (vec entries) 0 anchor-idx)))))
+           (let [sq (second newest)] (and sq (<= (long sq) w))))
+      (assoc base :victims (mapv first entries) :whole-group? true)
+
+      :else (assoc base :victims (mapv first (subvec entries 0 anchor-idx))
+                   :whole-group? false))))
+
+(defn- entry-seq
+  "Lazy [key-bytes seq-or-nil value-bytes] over `[start,end)`, skipping the
+   reserved space. Read transactions only."
+  [env start end chunk-size]
+  (lazy-seq
+   (let [batch (n/scan-chunk env {:start start :end end :limit chunk-size
+                                  :values? true})
+         decoded (->> batch
+                      (remove (fn [[^bytes kb _]]
+                                (= 0xFF (bit-and (aget kb 0) 0xff))))
+                      (map (fn [[^bytes kb ^bytes vb]]
+                             (let [gp (group-of kb)]
+                               [kb (kk/store-key-seq kb gp) vb (vec gp)]))))]
+     (cond
+       (empty? batch) nil
+       (< (count batch) chunk-size) decoded
+       :else (concat decoded
+                     (entry-seq env (n/key-successor (first (peek batch)))
+                                end chunk-size))))))
+
+(defn- mark-range
+  "Victim groups in `[start,end)`, computed in READ transactions only.
+
+   Nothing is written here, so marking never blocks the writer -- which is the
+   whole point of separating it from the sweep. Groups are found with one
+   partition-by, since versions of a key are contiguous."
+  [env start end w chunk-size]
+  (->> (entry-seq env start end chunk-size)
+       (partition-by peek)
+       (map (fn [group] (group-verdict (mapv #(subvec % 0 3) group) (long w))))
+       (remove #(empty? (:victims %)))
+       doall))
+
+(defn- split-points
+  "`n`-1 byte bounds that divide the keyspace into roughly equal ranges,
+   SNAPPED TO GROUP BOUNDARIES.
+
+   Snapping is not cosmetic: if a version group straddled two ranges, each half
+   would compute its verdict from half the versions and both would be wrong.
+   Sampled with a keys-only scan, so it reads no value pages."
+  [env ^long n chunk-size]
+  (when (> n 1)
+    (let [all (loop [s nil acc []]
+                (let [batch (n/scan-chunk env {:start s :end nil :limit chunk-size
+                                               :values? false})]
+                  (if (or (empty? batch) (< (count batch) chunk-size))
+                    (into acc (map first) batch)
+                    (recur (n/key-successor (first (peek batch)))
+                           (into acc (map first) batch)))))
+          usable (remove #(= 0xFF (bit-and (aget ^bytes % 0) 0xff)) all)
+          step (quot (count usable) n)]
+      (when (pos? step)
+        (->> (range 1 n)
+             (map #(nth usable (* % step) nil))
+             (remove nil?)
+             ;; snap past the whole group, so no group spans a boundary
+             (map #(kk/group-upper-bound (kk/store-key->user-key %)))
+             distinct
+             vec)))))
 
 (defn gc!
-  "Collect versions no live pin can reach. Returns `{:scanned n :collected n}`.
+  "Collect versions no live pin can reach. Returns
+   `{:scanned n :collected n :skipped n}`.
 
-   ONE WRITE TRANSACTION, reading and deleting inside it. That costs the writer
-   for the duration, and is deliberate: batching would read a group's verdict in
-   one transaction and execute it in another, with the single writer running in
-   between, so a group judged 'fully collectable' could have a new version
-   committed before the delete landed and that committed write would be
-   destroyed. Re-reading inside the deleting transaction is the alternative, and
-   for a sweep that is already sequential it is simpler to hold the one
-   transaction.
+   MARK AND SWEEP ARE SEPARATE, and that is what keeps the pause small. The
+   mark runs entirely in read transactions -- it never blocks the writer -- and
+   with `:parallelism` it is split across key ranges and marked concurrently,
+   which the ordered keyspace makes possible. Only the sweep takes the write
+   lock, in short batched transactions rather than one long one.
 
-   Deletes are collected during the cursor walk and applied after it, rather
-   than deleting at the cursor: `mdb_cursor_del` leaves the cursor positioned so
-   that a following MDB_NEXT can SKIP an entry, which would leave every other
-   stale version behind and make GC halve the garbage per pass instead of
-   converging."
-  [env registry ^long current-seq]
-  (let [w (watermark registry current-seq)]
-    (n/with-write-txn [txn env]
-      (let [victims
-            (n/with-cursor [cur txn]
-              (n/with-cursor-scope [ar kv dv]
-                (loop [ok (n/cursor-get! cur ar kv dv n/MDB_FIRST nil)
-                       group nil
-                       entries []
-                       victims []
-                       scanned 0]
-                  (let [kb (when ok (n/read-mdb-val kv))]
-                    (if (or (not ok)
-                            ;; the reserved 0xFF space is not user data
-                            (= 0xFF (bit-and (aget ^bytes kb 0) 0xff)))
-                      {:victims (into victims (collectable entries w))
-                       :scanned scanned}
-                      (let [g (vec (group-of kb))
-                            vb (n/read-mdb-val dv)
-                            entry [kb (kk/store-key-seq kb (byte-array g)) vb]]
-                        (if (= g group)
-                          (recur (n/cursor-get! cur ar kv dv n/MDB_NEXT nil)
-                                 group (conj entries entry) victims (inc scanned))
-                          (recur (n/cursor-get! cur ar kv dv n/MDB_NEXT nil)
-                                 g [entry]
-                                 (into victims (collectable entries w))
-                                 (inc scanned)))))))))]
-        (doseq [^bytes kb (:victims victims)]
-          (n/del-in-txn txn kb))
-        {:scanned (:scanned victims) :collected (count (:victims victims))}))))
+   Options:
+     :parallelism -- mark threads (default 1)
+     :batch-size  -- deletions per write transaction (default 1000)
+     :cutoff      -- stop after collecting about this many entries, so a first
+                     GC over a badly bloated store can be run in bounded slices
+                     rather than one enormous pass
+     :chunk-size  -- entries per read transaction while marking
+
+   THE SWEEP RE-CHECKS BEFORE DELETING A WHOLE GROUP. A group's verdict is
+   computed in the mark and executed later, with the single writer running in
+   between: a group judged fully tombstoned can have a new version committed
+   before the delete lands, and deleting it then would destroy a committed
+   write. Groups whose newest key moved are skipped and reported in `:skipped`.
+   Partial deletions need no such check -- removing versions strictly older than
+   the anchor stays correct however many newer ones appear.
+
+   Deletions are applied by key, never at the cursor: `mdb_cursor_del` positions
+   so a following MDB_NEXT SKIPS an entry, which would leave every other stale
+   version behind and make each pass halve the garbage instead of converging."
+  ([env registry current-seq] (gc! env registry current-seq {}))
+  ([env registry ^long current-seq
+    {:keys [parallelism batch-size cutoff chunk-size]
+     :or {parallelism 1 batch-size 1000 chunk-size 512}}]
+   (let [w (watermark registry current-seq)
+         bounds (split-points env parallelism chunk-size)
+         ranges (if (seq bounds)
+                  (map vector (cons nil bounds) (concat bounds [nil]))
+                  [[nil nil]])
+         marked (if (> (count ranges) 1)
+                  (apply concat (pmap (fn [[a b]] (mark-range env a b w chunk-size))
+                                      ranges))
+                  (mark-range env nil nil w chunk-size))
+         marked (remove #(empty? (:victims %)) marked)
+         marked (if cutoff
+                  (loop [gs marked acc [] n 0]
+                    (if (or (empty? gs) (>= n (long cutoff)))
+                      acc
+                      (recur (rest gs) (conj acc (first gs))
+                             (+ n (count (:victims (first gs)))))))
+                  marked)
+         scanned (reduce + 0 (map #(count (:victims %)) marked))]
+     (loop [gs marked collected 0 skipped 0]
+       (if (empty? gs)
+         {:scanned scanned :collected collected :skipped skipped}
+         (let [batch (loop [gs gs acc [] n 0]
+                       (if (or (empty? gs) (>= n (long batch-size)))
+                         [acc gs]
+                         (recur (rest gs) (conj acc (first gs))
+                                (+ n (count (:victims (first gs)))))))
+               [todo remaining] batch
+               [c sk]
+               (n/with-write-txn [txn env]
+                 (reduce (fn [[c sk] {:keys [victims whole-group? newest]}]
+                           (if (and whole-group?
+                                    (not (java.util.Arrays/equals
+                                          ^bytes newest
+                                          ^bytes (first (first (n/scan-chunk
+                                                                env {:start newest
+                                                                     :end nil :limit 1
+                                                                     :values? false}))))))
+                             ;; a newer version arrived after the mark
+                             [c (inc sk)]
+                             (do (doseq [^bytes kb victims] (n/del-in-txn txn kb))
+                                 [(+ c (count victims)) sk])))
+                         [0 0] todo))]
+           (recur remaining (+ collected c) (+ skipped sk))))))))

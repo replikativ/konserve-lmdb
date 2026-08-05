@@ -230,15 +230,50 @@ extra** — especially since LMDB never returns freed pages to the OS, making
 pre-GC bloat a permanent high-water mark on the file.
 
 ```clojure
-(def registry (v/pin-registry))
+;; :max-pin-age-ms bounds how long a pin can hold back collection.
+(def registry (v/pin-registry {:max-pin-age-ms 60000}))
 
 ;; Hold a pin while reading the past; GC will not collect under it.
 (v/with-pin [pin registry current-seq]
   (v/as-of (:env store) :a pin))
 
-(v/gc! (:env store) registry current-seq)
-;; => {:scanned 1200 :collected 1150}
+;; Mark runs in read transactions, split across key ranges and marked
+;; concurrently. Only the sweep takes the write lock, in short batches.
+(v/gc! (:env store) registry current-seq
+       {:parallelism 4     ; mark threads
+        :batch-size  1000  ; deletions per write transaction
+        :cutoff      50000}) ; bound one pass over a bloated store
+;; => {:scanned 1200 :collected 1150 :skipped 0}
 ```
+
+**Mark and sweep are separate**, which is what keeps the pause small. Marking
+never blocks the writer; the ordered keyspace lets it be split across ranges and
+run in parallel, with split points snapped to group boundaries so no version
+group is ever half-judged. The sweep re-checks before deleting a whole group,
+since the single writer may have committed a new version between mark and
+sweep — those groups are skipped and reported in `:skipped`.
+
+`:cutoff` bounds a single pass, so a first collection over a badly bloated store
+can be run in slices rather than one enormous transaction. Repeated slices
+converge to the same result.
+
+#### Returning space to the OS
+
+`gc!` frees pages for LMDB to **reuse**; the file itself never shrinks. To
+actually reclaim disk:
+
+```clojure
+(n/compact-to! (:env store) "/path/new")
+```
+
+This copies the environment omitting free pages. It runs in a read transaction
+so it does **not** block writers, but the copy is a snapshot — writes landing
+during it are not included. Needs room for both copies, and per `lmdb.h` it
+fails outright if the environment has suffered a page leak.
+
+This copy-and-swap is inherent to LMDB: a copy-on-write B-tree with no
+background compaction cannot shrink in place. An LSM store like RocksDB
+compacts in the background instead, and pays read amplification for it.
 
 The rule: delete every version strictly older than the newest version at or
 below the watermark, where the watermark is the oldest live pin (or the current
@@ -251,11 +286,11 @@ so the safe point is a local computation.
 
 Three things to know:
 
-- **A leaked pin stalls the watermark forever**, and since LMDB never returns
-  space, that is an unrecoverable disk commitment. Use `with-pin`, which
-  releases in a `finally`.
-- **`gc!` holds the single write transaction** for its whole pass, so it blocks
-  writers. Run it when you can afford that.
+- **A leaked pin stalls the watermark**, and since LMDB never returns space
+  that is an unrecoverable disk commitment. Use `with-pin`, which releases in a
+  `finally`, and set `:max-pin-age-ms` so a pin leaked by a crash eventually
+  lapses. An expired pin then **fails loudly** on use rather than quietly
+  serving state GC may already have collected.
 - **The pin registry is in-process.** A pin held in another process is invisible,
   so multi-process deployments must not run GC unattended.
 

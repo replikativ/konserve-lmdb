@@ -98,7 +98,7 @@
             not seen yet"
     (let [reg (v/pin-registry)]
       (is (= 100 (v/watermark reg 100)))
-      (v/with-pin [_ reg 40]
+      (v/with-pin [_p reg 40]
         (is (= 40 (v/watermark reg 100))))
       (is (= 100 (v/watermark reg 100))))))
 
@@ -361,8 +361,100 @@
             reg (v/pin-registry)]
         (dotimes [g 5] (k/assoc store :a {:gen (inc g)} {:sync? true}))
         (v/with-pin [pin reg at]
-          (is (= at pin) "the bound value IS the sequence")
+          (is (= at (v/pin-seq pin))
+              "the bound Pin carries the SEQUENCE, not the registry id")
           (v/gc! (:env store) reg
                  (n/with-write-txn [txn (:env store)] (s/next-sequence! txn)))
           (is (some? (v/as-of (:env store) :a pin))
               "and it is directly usable as an as-of bound after GC"))))))
+
+;;; Pin leases
+
+(deftest expired-pin-stops-holding-the-watermark
+  (testing "without a lease one leaked pin freezes collection forever, and
+            since LMDB never returns space that is unrecoverable"
+    (let [reg (v/pin-registry {:max-pin-age-ms 1})]
+      (v/with-pin [pin reg 10]
+        (is (= 10 (v/watermark reg 100)))
+        (Thread/sleep 30)
+        (is (= 100 (v/watermark reg 100)) "the lease lapsed, GC may proceed")
+        (is (v/expired? pin))))))
+
+(deftest expired-pin-fails-loudly
+  (testing "expiring silently while still answering reads would serve post-GC
+            state as though consistent -- worse than either failure alone"
+    (with-vstore [store]
+      (k/assoc store :a 1 {:sync? true})
+      (let [reg (v/pin-registry {:max-pin-age-ms 1})]
+        (v/with-pin [pin reg (n/with-write-txn [txn (:env store)]
+                               (s/next-sequence! txn))]
+          (Thread/sleep 30)
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"expired"
+                                (v/as-of (:env store) :a pin))))))))
+
+(deftest unexpiring-registry-is-the-default
+  (let [reg (v/pin-registry)]
+    (v/with-pin [pin reg 5]
+      (Thread/sleep 5)
+      (is (not (v/expired? pin)))
+      (is (= 5 (v/watermark reg 100))))))
+
+;;; Parallel mark
+
+(deftest parallel-mark-matches-serial
+  (with-vstore [store]
+    (doseq [r (range 6) key (range 60)] (k/assoc store key {:r r} {:sync? true}))
+    (let [reg (v/pin-registry)
+          cur (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))
+          res (v/gc! (:env store) reg cur {:parallelism 4 :batch-size 50})]
+      (is (pos? (:collected res)))
+      (is (zero? (:skipped res)))
+      (is (every? #(= {:r 5} (k/get store % nil {:sync? true})) (range 60))
+          "parallel marking must preserve every current value")
+      (is (every? #(= 1 (count (v/history (:env store) %))) (range 60))
+          "and collect every superseded version, so no group was split across
+           a range boundary and half-judged"))))
+
+(deftest gc-cutoff-bounds-a-single-pass
+  (testing "a first GC over a badly bloated store should be runnable in slices"
+    (with-vstore [store]
+      (doseq [r (range 8) key (range 30)] (k/assoc store key r {:sync? true}))
+      (let [reg (v/pin-registry)
+            cur (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))
+            first-pass (v/gc! (:env store) reg cur {:cutoff 20})]
+        (is (<= (:collected first-pass) 60) "bounded, not the whole 210")
+        (is (pos? (:collected first-pass)))
+        ;; repeated passes converge
+        (loop [i 0]
+          (when (and (< i 30)
+                     (pos? (:collected (v/gc! (:env store) reg cur {:cutoff 20}))))
+            (recur (inc i))))
+        (is (every? #(= 7 (k/get store % nil {:sync? true})) (range 30)))
+        (is (every? #(= 1 (count (v/history (:env store) %))) (range 30))
+            "slices converge to the same result as one pass")))))
+
+;;; Compaction
+
+(deftest compact-reclaims-file-space
+  (testing "gc! frees pages for REUSE; only compaction returns them to the OS"
+    (let [path (tmp-path) target (str (tmp-path) "-compact")
+          store (s/connect-store path :versioned? true)]
+      (try
+        (doseq [r (range 40) key (range 50)]
+          (k/assoc store key {:r r :pad (apply str (repeat 200 \x))} {:sync? true}))
+        (let [reg (v/pin-registry)
+              cur (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))]
+          (v/gc! (:env store) reg cur))
+        (let [before (.length (java.io.File. path "data.mdb"))]
+          (n/compact-to! (:env store) target)
+          (let [after (.length (java.io.File. target "data.mdb"))]
+            (is (pos? after))
+            (is (< after before)
+                (str "compacted " before " -> " after " bytes"))))
+        (testing "and the compacted copy is a working store"
+          (let [copy (s/connect-store target :versioned? true)]
+            (try
+              (is (every? #(= 39 (:r (k/get copy % nil {:sync? true}))) (range 50)))
+              (finally (s/release-store copy)))))
+        (finally (s/release-store store)
+                 (delete-dir (File. path)) (delete-dir (File. target)))))))

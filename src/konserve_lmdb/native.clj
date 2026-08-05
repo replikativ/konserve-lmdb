@@ -63,6 +63,7 @@
 (def ^:const MDB_NOTLS     0x200000)  ; Don't use thread-local storage
 (def ^:const MDB_NORDAHEAD 0x800000)  ; Don't use read-ahead - reduces memory pressure
 (def ^:const MDB_NOTFOUND  -30798)
+(def ^:const MDB_CP_COMPACT 0x01)  ; omit free pages when copying
 
 ;;; Struct definitions
 
@@ -93,6 +94,10 @@
 (ffi/defcfn mdb-env-set-maxdbs
   "Set the maximum number of named databases."
   mdb_env_set_maxdbs [::mem/pointer ::mem/int] ::mem/int)
+
+(ffi/defcfn mdb-env-copy2
+  "Copy an environment to the specified path, with options."
+  mdb_env_copy2 [::mem/pointer ::mem/c-string ::mem/int] ::mem/int)
 
 (ffi/defcfn mdb-env-sync
   "Flush data buffers to disk."
@@ -577,6 +582,26 @@
       (zero? rc)           true
       (= rc MDB_NOTFOUND)  false
       :else                (do (check-rc rc "mdb_cursor_get") false))))
+
+(defn compact-to!
+  "Copy this environment to `path`, omitting free pages.
+
+   THE ONLY WAY TO RETURN SPACE TO THE OS. `gc!` frees pages for LMDB to reuse,
+   but the map file never shrinks -- its high-water mark is permanent. This
+   writes a fresh file containing only live pages, sequentially renumbered.
+
+   Runs inside a read transaction, so it does NOT block writers; the copy is a
+   snapshot from the moment it starts, and writes landing during the copy are
+   not in it. So the sequence is: compact to a new path, stop writers, copy any
+   delta or simply accept the snapshot, swap, delete the old.
+
+   Needs room for both copies. Per lmdb.h it fails outright if the environment
+   has suffered a page leak."
+  [env ^String path]
+  (.mkdirs (java.io.File. path))
+  (with-env-op env
+    (check-rc (mdb-env-copy2 (:env-ptr env) path MDB_CP_COMPACT) "mdb_env_copy2"))
+  path)
 
 (defn ubcmp
   "Unsigned byte comparison -- what LMDB's default comparator does."
