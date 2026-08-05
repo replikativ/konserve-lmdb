@@ -12,6 +12,7 @@
             [konserve-lmdb.native :as n]
             [konserve-lmdb.buffer :as buf]
             [konserve-lmdb.keys :as kk]
+            [konserve-lmdb.versioned :as v]
             [replikativ.logging :as log]
             [boring.core :as boring]
             [boring.mmap :as bmm]
@@ -106,8 +107,10 @@
    Absent marker plus existing data means a v1 store: WARN, KEEP WORKING, DO NOT
    REFUSE. Refusing on upgrade breaks a running system for something that is not
    a correctness problem, and a store that worked yesterday should still work
-   after a version bump. `:format` forces the decision either way."
-  [env path requested]
+   after a version bump. `:format` forces the decision either way.
+
+   Returns `{:key-format :v1|:v2 :versioned? bool}`."
+  [env path requested versioned?]
   (let [marker (read-format-marker env)
         detected (cond
                    marker                (:format-version marker)
@@ -122,8 +125,9 @@
     (cond
       (= detected :new)
       (do (n/lmdb-put env format-marker-key
-                      (boring/encode {:format-version current-format-version}))
-          :v2)
+                      (boring/encode {:format-version current-format-version
+                                      :versioned? (boolean versioned?)}))
+          {:key-format :v2 :versioned? (boolean versioned?)})
 
       (= detected 1)
       (do (when-not (= requested :v1)
@@ -133,9 +137,21 @@
                            "(konserve-lmdb.migrate/migrate-store! \"" path "\" "
                            "\"<new-path>\" opts). v1 support will be removed in "
                            "a future release.")))
-          :v1)
+          {:key-format :v1 :versioned? false})
 
-      (= detected current-format-version) :v2
+      (= detected current-format-version)
+      (do (when (and (some? versioned?)
+                     (not= (boolean versioned?) (boolean (:versioned? marker))))
+            (throw (ex-info (str "Store at " path " was created with :versioned? "
+                                 (boolean (:versioned? marker)) " and cannot be "
+                                 "reopened as " (boolean versioned?) ". Versioned "
+                                 "and unversioned entries share a key layout, so "
+                                 "the modes interoperate -- but flipping silently "
+                                 "would change what -dissoc means, so it must be "
+                                 "explicit.")
+                            {:type :store-configuration-error
+                             :backend "konserve-lmdb" :path path})))
+          {:key-format :v2 :versioned? (boolean (:versioned? marker))})
 
       :else
       (throw (ex-info (str "Store at " path " declares format version " detected
@@ -257,20 +273,34 @@
           (buf/decode-from buf))
         (boring/decode (bmm/segment-source (MemorySegment/ofBuffer buf)) opts)))))
 
+;;; Reads that respect the store's mode
+
+(defn- current-value-bytes
+  "Value bytes for `key`, or nil.
+
+   In versioned mode this is the newest version, and a tombstone reads as
+   absence -- `delete!` appends rather than removes, so the entry is still
+   there and only the read may not see it."
+  ^bytes [store key]
+  (if (:versioned? store)
+    (when-let [[_ vb] (v/latest (:env store) key)]
+      (when-not (v/tombstone? vb) vb))
+    (n/lmdb-get (:env store) (encode-key (:key-format store) key))))
+
 ;;; Store record
 
 (defrecord LMDBStore [env ^String path locks write-hooks type-handlers
-                      registry index key-format]
+                      registry index key-format versioned?]
   p/PEDNKeyValueStore
-  (-exists? [_ key opts]
+  (-exists? [this key opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (some? (n/lmdb-get env (encode-key key-format key))))))
+                 (some? (current-value-bytes this key)))))
 
   (-get-meta [this key opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (when-let [data-bytes (n/lmdb-get env (encode-key key-format key))]
+                 (when-let [data-bytes (current-value-bytes this key)]
                    (:meta (store-decode this data-bytes))))))
 
   (-get-in [this key-vec not-found opts]
@@ -278,7 +308,7 @@
                 (go-try-
                  (let [key (first key-vec)
                        path (rest key-vec)]
-                   (if-let [data-bytes (n/lmdb-get env (encode-key key-format key))]
+                   (if-let [data-bytes (current-value-bytes this key)]
                      (let [data (store-decode this data-bytes)]
                        ;; Check for Direct API data (missing :meta key)
                        (when-not (contains? data :meta)
@@ -300,7 +330,10 @@
                        key-bytes (encode-key key-format key)
                        decode-fn (make-buf-decode-fn this)]
                    (n/with-write-txn [txn env]
-                     (let [old-data (n/get-decode-in-txn txn key-bytes decode-fn)
+                     (let [old-data (if versioned?
+                                      (when-let [vb (current-value-bytes this key)]
+                                        (store-decode this vb))
+                                      (n/get-decode-in-txn txn key-bytes decode-fn))
                            old-meta (:meta old-data)
                            old-value (:value old-data)
                            ;; meta-up-fn is (partial meta-update key :edn) which takes [old]
@@ -310,7 +343,14 @@
                                        val)
                            new-data {:meta new-meta
                                      :value new-value}]
-                       (n/put-in-txn txn key-bytes (store-encode this new-data))
+                       ;; A new version rather than an overwrite. The sequence
+                       ;; is allocated INSIDE this write transaction, so it is
+                       ;; unique under LMDB's single writer.
+                       (n/put-in-txn txn
+                                     (if versioned?
+                                       (kk/versioned-key key (next-sequence! txn))
+                                       key-bytes)
+                                     (store-encode this new-data))
                        [old-value new-value]))))))
 
   (-update-in [this key-vec meta-up-fn up-fn opts]
@@ -323,7 +363,10 @@
                        key-bytes (encode-key key-format key)
                        decode-fn (make-buf-decode-fn this)]
                    (n/with-write-txn [txn env]
-                     (let [old-data (n/get-decode-in-txn txn key-bytes decode-fn)
+                     (let [old-data (if versioned?
+                                      (when-let [vb (current-value-bytes this key)]
+                                        (store-decode this vb))
+                                      (n/get-decode-in-txn txn key-bytes decode-fn))
                            old-meta (:meta old-data)
                            old-value (:value old-data)
                            target-val (if (seq path)
@@ -337,13 +380,27 @@
                                        new-target)
                            new-data {:meta new-meta
                                      :value new-value}]
-                       (n/put-in-txn txn key-bytes (store-encode this new-data))
+                       ;; A new version rather than an overwrite. The sequence
+                       ;; is allocated INSIDE this write transaction, so it is
+                       ;; unique under LMDB's single writer.
+                       (n/put-in-txn txn
+                                     (if versioned?
+                                       (kk/versioned-key key (next-sequence! txn))
+                                       key-bytes)
+                                     (store-encode this new-data))
                        [old-value new-value]))))))
 
   (-dissoc [_ key opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (n/lmdb-del env (encode-key key-format key)))))
+                 (if versioned?
+                   ;; A tombstone, not a removal: a pin taken before this must
+                   ;; still see the value, so the entry is added rather than
+                   ;; deleted. GC collects it once no live pin can reach it.
+                   (n/with-write-txn [txn env]
+                     (v/delete! txn key (next-sequence! txn))
+                     true)
+                   (n/lmdb-del env (encode-key key-format key))))))
 
   p/PMultiKeySupport
   (-supports-multi-key? [_] true)
@@ -399,12 +456,28 @@
   (-keys [_this opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (let [all-keys (n/lmdb-keys env)]
+                 (let [all-keys (cond->> (remove reserved-key? (n/lmdb-keys env))
+                                  ;; Versions of a key are CONTIGUOUS, so one
+                                  ;; partition-by groups them and the LAST entry
+                                  ;; of each run is the newest. That is the whole
+                                  ;; dedupe -- no sorting, no map.
+                                  versioned?
+                                  (#(->> %
+                                         (partition-by
+                                          (fn [^bytes kb]
+                                            (vec (kk/group-prefix
+                                                  (kk/store-key->user-key kb)))))
+                                         (map last))))]
                    (->> all-keys
-                        ;; The format marker is not a user key and no key
-                        ;; decoder can parse it -- skip before decoding, not
-                        ;; after. Same hook the :append-log filter below uses.
-                        (remove reserved-key?)
+                        ;; If the newest version is a TOMBSTONE the key is
+                        ;; deleted and must not be listed. Not "newest
+                        ;; non-tombstone": that would skip back past the
+                        ;; tombstone and report deleted keys, and then stop
+                        ;; reporting them once GC collapsed the group -- making
+                        ;; GC observably change -keys output.
+                        (remove (fn [^bytes kb]
+                                  (and versioned?
+                                       (v/tombstone? (n/lmdb-get env kb)))))
                         (map (fn [^bytes kb]
                                (let [key (decode-key key-format kb)
                                      ;; Only decode metadata, skip the value blob for efficiency
@@ -448,14 +521,24 @@
                                           :else (throw (ex-info "Unsupported binary type" {:type (type val)})))
                        decode-fn (make-buf-decode-fn this)]
                    (n/with-write-txn [txn env]
-                     (let [old-data (n/get-decode-in-txn txn key-bytes decode-fn)
+                     (let [old-data (if versioned?
+                                      (when-let [vb (current-value-bytes this key)]
+                                        (store-decode this vb))
+                                      (n/get-decode-in-txn txn key-bytes decode-fn))
                            old-meta (:meta old-data)
                            old-value (:value old-data)
                            ;; meta-up-fn is (partial meta-update key :binary) which takes [old]
                            new-meta (if meta-up-fn (meta-up-fn old-meta) old-meta)
                            new-data {:meta new-meta
                                      :value bytes-val}]
-                       (n/put-in-txn txn key-bytes (store-encode this new-data))
+                       ;; A new version rather than an overwrite. The sequence
+                       ;; is allocated INSIDE this write transaction, so it is
+                       ;; unique under LMDB's single writer.
+                       (n/put-in-txn txn
+                                     (if versioned?
+                                       (kk/versioned-key key (next-sequence! txn))
+                                       key-bytes)
+                                     (store-encode this new-data))
                        [old-value bytes-val]))))))
 
   p/PWriteHookStore
@@ -514,7 +597,7 @@
 
      ;; With NORDAHEAD flag for large datasets:
      (def store (connect-store \"/tmp/big-store\" :flags n/MDB_NORDAHEAD))"
-  [path & {:keys [map-size flags type-handlers registry index format] :as params
+  [path & {:keys [map-size flags type-handlers registry index format versioned?] :as params
            :or {map-size +default-map-size+
                 flags 0}}]
   ;; REFUSED, not ignored. This store bypasses DefaultStore entirely and uses
@@ -557,8 +640,9 @@
           handlers (or type-handlers (buf/create-handler-registry [] {}))
       ;; locks is always nil - we use LMDB transactions for atomicity
       ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
-          key-format (detect-format! env path format)]
-      (->LMDBStore env path nil (atom {}) handlers registry index key-format))))
+          {:keys [key-format versioned?]} (detect-format! env path format versioned?)]
+      (->LMDBStore env path nil (atom {}) handlers registry index key-format
+                   versioned?))))
 
 (defn release-store
   "Release/close the LMDB store."

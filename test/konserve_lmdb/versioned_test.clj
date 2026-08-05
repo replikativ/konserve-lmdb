@@ -1,6 +1,7 @@
 (ns konserve-lmdb.versioned-test
   "Mode B: versions, tombstones, pins and GC."
   (:require [clojure.test :refer [deftest testing is]]
+            [konserve.core :as k]
             [konserve-lmdb.store :as s]
             [konserve-lmdb.native :as n]
             [konserve-lmdb.keys :as kk]
@@ -217,3 +218,101 @@
       (v/gc! env reg 5)
       (is (some? (n/lmdb-get env s/format-marker-key)) "marker survives")
       (is (some? (n/lmdb-get env s/sequence-key)) "sequence counter survives"))))
+
+;;; Wired through the konserve protocols
+
+(defmacro with-vstore [[sym] & body]
+  `(let [path# (tmp-path)
+         ~sym (s/connect-store path# :versioned? true)]
+     (try ~@body
+          (finally (s/release-store ~sym) (delete-dir (File. path#))))))
+
+(deftest versioned-store-behaves-like-a-store
+  (testing "mode B still satisfies PEDNKeyValueStore -- newest-version-wins is
+            a faithful implementation of a mutable document interface"
+    (with-vstore [store]
+      (is (true? (:versioned? store)))
+      (k/assoc store :a 1 {:sync? true})
+      (is (= 1 (k/get store :a nil {:sync? true})))
+      (is (true? (k/exists? store :a {:sync? true})))
+      (k/assoc store :a 2 {:sync? true})
+      (is (= 2 (k/get store :a nil {:sync? true})) "newest version wins")
+      (k/assoc store :b 3 {:sync? true})
+      (is (= #{:a :b} (set (map :key (k/keys store {:sync? true}))))
+          "-keys dedupes versions rather than listing each one"))))
+
+(deftest assoc-appends-rather-than-overwrites
+  (with-vstore [store]
+    (dotimes [i 4] (k/assoc store :a i {:sync? true}))
+    (is (= 3 (k/get store :a nil {:sync? true})))
+    (is (= 4 (count (v/history (:env store) :a)))
+        "every write left a version behind -- this is the bloat GC exists for")))
+
+(deftest update-in-reads-the-newest-version
+  (with-vstore [store]
+    (k/assoc store :a {:n 1} {:sync? true})
+    (k/update-in store [:a :n] inc {:sync? true})
+    (k/update-in store [:a :n] inc {:sync? true})
+    (is (= {:n 3} (k/get store :a nil {:sync? true}))
+        "a read-modify-write must see the newest version, not the oldest")))
+
+(deftest dissoc-tombstones-and-hides
+  (with-vstore [store]
+    (k/assoc store :a 1 {:sync? true})
+    (k/dissoc store :a {:sync? true})
+    (is (nil? (k/get store :a nil {:sync? true})) "reads as absent")
+    (is (false? (k/exists? store :a {:sync? true})))
+    (is (= [] (map :key (k/keys store {:sync? true})))
+        "a tombstoned key must not be listed")
+    (is (= 2 (count (v/history (:env store) :a)))
+        "but the value is still there, for a pin taken before the delete")))
+
+(deftest reassoc-after-dissoc-works
+  (with-vstore [store]
+    (k/assoc store :a 1 {:sync? true})
+    (k/dissoc store :a {:sync? true})
+    (k/assoc store :a 2 {:sync? true})
+    (is (= 2 (k/get store :a nil {:sync? true})))
+    (is (= [:a] (map :key (k/keys store {:sync? true}))))))
+
+(deftest gc-through-the-store-preserves-current-state
+  (with-vstore [store]
+    (dotimes [i 10] (k/assoc store :a i {:sync? true}))
+    (k/assoc store :b :keep {:sync? true})
+    (let [reg (v/pin-registry)
+          cur (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))]
+      (v/gc! (:env store) reg cur))
+    (is (= 9 (k/get store :a nil {:sync? true})) "current value survives GC")
+    (is (= :keep (k/get store :b nil {:sync? true})))
+    (is (= #{:a :b} (set (map :key (k/keys store {:sync? true})))))
+    (is (= 1 (count (v/history (:env store) :a))) "history collapsed")))
+
+(deftest unversioned-store-is-unaffected
+  (testing "mode A must pay nothing for mode B existing"
+    (let [path (tmp-path)
+          store (s/connect-store path)]
+      (try
+        (is (false? (:versioned? store)))
+        (k/assoc store :a 1 {:sync? true})
+        (k/assoc store :a 2 {:sync? true})
+        (is (= 2 (k/get store :a nil {:sync? true})))
+        (is (= 1 (count (remove #(= 0xFF (bit-and (aget ^bytes % 0) 0xff))
+                                (n/lmdb-keys (:env store)))))
+            "one user key, overwritten in place -- no version accumulated")
+        (finally (s/release-store store) (delete-dir (File. path)))))))
+
+(deftest mode-cannot-be-flipped-silently
+  (testing "the layouts interoperate, but flipping changes what -dissoc means,
+            so it must be explicit rather than silent"
+    (let [path (tmp-path)]
+      (try
+        (let [store (s/connect-store path :versioned? true)]
+          (k/assoc store :a 1 {:sync? true})
+          (s/release-store store))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"cannot be.*reopened"
+                              (s/connect-store path :versioned? false)))
+        (testing "and reopening without the option keeps whatever it was"
+          (let [store (s/connect-store path)]
+            (try (is (true? (:versioned? store)))
+                 (finally (s/release-store store)))))
+        (finally (delete-dir (File. path)))))))

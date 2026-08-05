@@ -193,6 +193,72 @@ Two things worth knowing:
   keys sort by (type, length, content), so `"z"` sorts after `"aa"` and
   negative integers sort last.
 
+### Versioned Stores (experimental)
+
+Opt in at creation. Writes then **append a new version** instead of overwriting,
+which buys copy-on-write semantics, reads as of a point in the past, and history.
+
+```clojure
+(require '[konserve-lmdb.versioned :as v])
+
+(def store (s/connect-store "/tmp/vstore" :versioned? true))
+
+(k/assoc store :a 1 {:sync? true})
+(k/assoc store :a 2 {:sync? true})
+(k/get store :a nil {:sync? true})        ;; => 2, newest version wins
+
+(v/history (:env store) :a)               ;; => ([2 <bytes>] [1 <bytes>])
+(v/as-of   (:env store) :a 1)             ;; the value as of sequence 1
+```
+
+It still satisfies `PEDNKeyValueStore` — "newest version wins" is a faithful
+implementation of a mutable document interface. `-dissoc` writes a **tombstone**
+rather than removing, so a reader holding a pin from before the delete still
+sees the value; the key reads as absent and is not listed by `keys`.
+
+**Versions are ordered by a store sequence, not a clock.** A timestamp would be
+part of the key, so two writes in the same millisecond would collide on one key
+and the second would silently overwrite the first — and a skewed clock across
+processes could write a later value at an earlier position, where `get` would
+never find it.
+
+#### Garbage collection
+
+Every write grows the store and nothing shrinks it until GC runs. That is
+inherent to copy-on-write, so **GC is part of the feature, not an optional
+extra** — especially since LMDB never returns freed pages to the OS, making
+pre-GC bloat a permanent high-water mark on the file.
+
+```clojure
+(def registry (v/pin-registry))
+
+;; Hold a pin while reading the past; GC will not collect under it.
+(v/with-pin [pin registry current-seq]
+  (v/as-of (:env store) :a pin))
+
+(v/gc! (:env store) registry current-seq)
+;; => {:scanned 1200 :collected 1150}
+```
+
+The rule: delete every version strictly older than the newest version at or
+below the watermark, where the watermark is the oldest live pin (or the current
+sequence when none is live).
+
+This is much simpler than tombstone collection in a CRDT, where you cannot drop
+a tombstone until you know every replica has seen the delete — that needs causal
+stability, hence coordination. Here there is a single writer and a total order,
+so the safe point is a local computation.
+
+Three things to know:
+
+- **A leaked pin stalls the watermark forever**, and since LMDB never returns
+  space, that is an unrecoverable disk commitment. Use `with-pin`, which
+  releases in a `finally`.
+- **`gc!` holds the single write transaction** for its whole pass, so it blocks
+  writers. Run it when you can afford that.
+- **The pin registry is in-process.** A pin held in another process is invisible,
+  so multi-process deployments must not run GC unattended.
+
 ### Migrating a v1 store
 
 Stores created before format v2 keep working, with a warning at connect. To get
