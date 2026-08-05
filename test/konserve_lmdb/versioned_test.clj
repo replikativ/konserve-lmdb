@@ -1,0 +1,219 @@
+(ns konserve-lmdb.versioned-test
+  "Mode B: versions, tombstones, pins and GC."
+  (:require [clojure.test :refer [deftest testing is]]
+            [konserve-lmdb.store :as s]
+            [konserve-lmdb.native :as n]
+            [konserve-lmdb.keys :as kk]
+            [konserve-lmdb.versioned :as v])
+  (:import [java.io File]
+           [java.util UUID]))
+
+(defn- tmp-path [] (str "/tmp/klmdb-ver-" (UUID/randomUUID)))
+
+(defn- delete-dir [^File dir]
+  (when (.exists dir)
+    (doseq [^File f (.listFiles dir)] (.delete f))
+    (.delete dir)))
+
+(defn- bs ^bytes [x] (.getBytes (pr-str x) "UTF-8"))
+(defn- un [^bytes b] (when b (read-string (String. b "UTF-8"))))
+
+(defmacro with-env [[sym] & body]
+  `(let [path# (tmp-path)]
+     (.mkdirs (File. ^String path#))
+     (let [~sym (n/open-env path# {})]
+       (try ~@body
+            (finally (n/close-env ~sym) (delete-dir (File. path#)))))))
+
+(defn- put! [env k val seq-no]
+  (n/with-write-txn [txn env] (v/put-version! txn k (bs val) seq-no)))
+
+(defn- del! [env k seq-no]
+  (n/with-write-txn [txn env] (v/delete! txn k seq-no)))
+
+;;; Reads
+
+(deftest latest-returns-newest-version
+  (with-env [env]
+    (put! env "a" :v1 1)
+    (put! env "a" :v2 5)
+    (put! env "a" :v3 9)
+    (is (= :v3 (un (second (v/latest env "a")))))))
+
+(deftest latest-is-absent-for-unknown-key
+  (testing "must not return the previous key's newest version -- the group
+            bounds are what prevent a seek-then-step-back from leaking across"
+    (with-env [env]
+      (put! env "aaa" :a 1)
+      (put! env "ccc" :c 2)
+      (is (nil? (v/latest env "bbb")))
+      (is (nil? (v/latest env "zzz")))
+      (is (nil? (v/latest env "a"))))))
+
+(deftest as-of-reads-the-past
+  (with-env [env]
+    (put! env "a" :v1 10)
+    (put! env "a" :v2 20)
+    (put! env "a" :v3 30)
+    (is (= :v3 (un (second (v/as-of env "a" 30)))))
+    (is (= :v2 (un (second (v/as-of env "a" 25)))))
+    (is (= :v1 (un (second (v/as-of env "a" 10))))
+        "a pin exactly AT a version must see it -- newest <= pin, not < pin")
+    (is (nil? (v/as-of env "a" 9)) "before every version is absence")))
+
+(deftest history-is-newest-first
+  (with-env [env]
+    (put! env "a" :v1 1)
+    (put! env "a" :v2 2)
+    (del! env "a" 3)
+    (is (= [[3 nil] [2 :v2] [1 :v1]]
+           (mapv (fn [[s vb]] [s (un vb)]) (v/history env "a"))))))
+
+(deftest mode-a-entry-reads-as-oldest-version
+  (testing "an A->B flip needs no migration: the slot-less entry is version
+            -infinity and must be found by a versioned read"
+    (with-env [env]
+      (n/lmdb-put env (kk/store-key "a") (bs :pre-migration))
+      (is (= :pre-migration (un (second (v/latest env "a")))))
+      (put! env "a" :after 5)
+      (is (= :after (un (second (v/latest env "a")))))
+      (is (= :pre-migration (un (second (v/as-of env "a" 1))))))))
+
+;;; Tombstones
+
+(deftest delete-is-a-tombstone-not-a-removal
+  (with-env [env]
+    (put! env "a" :v1 1)
+    (del! env "a" 2)
+    (is (v/tombstone? (second (v/latest env "a"))) "newest is a tombstone")
+    (is (= :v1 (un (second (v/as-of env "a" 1))))
+        "a pin from before the delete still sees the value")))
+
+;;; Pins
+
+(deftest watermark-is-bounded-when-no-pin-is-live
+  (testing "never +infinity: a pin taken while GC runs is at or above the
+            current sequence, so bounding by it protects a pin the registry has
+            not seen yet"
+    (let [reg (v/pin-registry)]
+      (is (= 100 (v/watermark reg 100)))
+      (v/with-pin [_ reg 40]
+        (is (= 40 (v/watermark reg 100))))
+      (is (= 100 (v/watermark reg 100))))))
+
+(deftest watermark-takes-the-minimum
+  (let [reg (v/pin-registry)]
+    (v/with-pin [_ reg 70]
+      (v/with-pin [_ reg 30]
+        (v/with-pin [_ reg 50]
+          (is (= 30 (v/watermark reg 100))))))))
+
+(deftest pin-is-released-on-exception
+  (testing "a leaked pin stalls the watermark forever, and LMDB never returns
+            space, so that is an unrecoverable disk commitment"
+    (let [reg (v/pin-registry)]
+      (is (thrown? Exception (v/with-pin [_ reg 5] (throw (Exception. "boom")))))
+      (is (= 99 (v/watermark reg 99))))))
+
+;;; GC
+
+(deftest gc-collects-superseded-versions
+  (with-env [env]
+    (let [reg (v/pin-registry)]
+      (dotimes [i 5] (put! env "a" (keyword (str "v" i)) (inc i)))
+      (is (= 5 (count (v/history env "a"))))
+      (let [r (v/gc! env reg 5)]
+        (is (= 4 (:collected r))))
+      (is (= [[5 :v4]] (mapv (fn [[s vb]] [s (un vb)]) (v/history env "a")))
+          "only the newest survives")
+      (is (= :v4 (un (second (v/latest env "a")))) "and it still reads"))))
+
+(deftest gc-respects-a-live-pin
+  (with-env [env]
+    (let [reg (v/pin-registry)]
+      (dotimes [i 5] (put! env "a" (keyword (str "v" i)) (inc i)))
+      (v/with-pin [_ reg 3]
+        (v/gc! env reg 5)
+        (is (= :v2 (un (second (v/as-of env "a" 3))))
+            "the pinned read must survive GC"))
+      (is (= [5 4 3] (mapv first (v/history env "a")))
+          "the anchor at the watermark is kept ALONG WITH everything newer;
+           only versions strictly older than it are collected"))))
+
+(deftest gc-keeps-nothing-when-no-version-is-below-the-watermark
+  (testing "the tempting fallback -- keep the newest anyway -- turns a correct
+            ABSENCE into a phantom read for a pin below every version"
+    (with-env [env]
+      (let [reg (v/pin-registry)]
+        (put! env "a" :v1 10)
+        (put! env "a" :v2 20)
+        (v/with-pin [_ reg 5]
+          (is (= 0 (:collected (v/gc! env reg 20))))
+          (is (nil? (v/as-of env "a" 5))
+              "a pin below every version saw absence and must keep seeing it"))))))
+
+(deftest gc-removes-a-fully-tombstoned-group
+  (with-env [env]
+    (let [reg (v/pin-registry)]
+      (put! env "a" :v1 1)
+      (del! env "a" 2)
+      (put! env "b" :keep 3)
+      (v/gc! env reg 5)
+      (is (empty? (v/history env "a")) "the whole group goes")
+      (is (= :keep (un (second (v/latest env "b")))) "neighbours untouched"))))
+
+(deftest gc-removes-the-mode-a-entry-with-the-group
+  (testing "scoping the delete to the version prefix would leave the slot-less
+            entry behind, and the deleted key would rise from the dead holding
+            its pre-migration value"
+    (with-env [env]
+      (let [reg (v/pin-registry)]
+        (n/lmdb-put env (kk/store-key "a") (bs :pre-migration))
+        (del! env "a" 2)
+        (v/gc! env reg 5)
+        (is (nil? (v/latest env "a"))
+            "the key must stay deleted, not resurrect as :pre-migration")))))
+
+(deftest gc-does-not-merge-adjacent-groups
+  (testing "group boundaries are derived by decoding, not by scanning for the
+            first 0x00 -- a long's body bytes contain 0x00 and would truncate"
+    (with-env [env]
+      (let [reg (v/pin-registry)]
+        (doseq [k [1 2 3 256 -1 "a" ["x" 1] ["x" 2]]]
+          (put! env k :old 1)
+          (put! env k :new 2))
+        (v/gc! env reg 5)
+        (doseq [k [1 2 3 256 -1 "a" ["x" 1] ["x" 2]]]
+          (is (= :new (un (second (v/latest env k))))
+              (str "newest survives for " (pr-str k)))
+          (is (= 1 (count (v/history env k)))
+              (str "exactly one version left for " (pr-str k))))))))
+
+(deftest gc-is-idempotent
+  (with-env [env]
+    (let [reg (v/pin-registry)]
+      (dotimes [i 4] (put! env "a" i (inc i)))
+      (v/gc! env reg 4)
+      (is (= 0 (:collected (v/gc! env reg 4))) "a second pass finds nothing")
+      (is (= 1 (count (v/history env "a")))))))
+
+(deftest gc-converges-rather-than-halving
+  (testing "deleting at the cursor leaves every other entry behind, because
+            mdb_cursor_del positions so a following MDB_NEXT skips one"
+    (with-env [env]
+      (let [reg (v/pin-registry)]
+        (dotimes [i 50] (put! env "a" i (inc i)))
+        (v/gc! env reg 50)
+        (is (= 1 (count (v/history env "a")))
+            "one pass must collect all 49, not 25 of them")))))
+
+(deftest gc-leaves-the-reserved-space-alone
+  (with-env [env]
+    (let [reg (v/pin-registry)]
+      (n/lmdb-put env s/format-marker-key (bs {:format-version 2}))
+      (n/lmdb-put env s/sequence-key (byte-array 8))
+      (put! env "a" :v1 1)
+      (put! env "a" :v2 2)
+      (v/gc! env reg 5)
+      (is (some? (n/lmdb-get env s/format-marker-key)) "marker survives")
+      (is (some? (n/lmdb-get env s/sequence-key)) "sequence counter survives"))))
