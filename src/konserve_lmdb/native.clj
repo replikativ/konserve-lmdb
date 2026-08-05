@@ -142,9 +142,29 @@
   "Retrieve by cursor."
   mdb_cursor_get [::mem/pointer ::mem/pointer ::mem/pointer ::mem/int] ::mem/int)
 
-;; Cursor operations
-(def ^:const MDB_FIRST  0)
-(def ^:const MDB_NEXT   8)
+(ffi/defcfn mdb-cursor-put
+  "Store by cursor."
+  mdb_cursor_put [::mem/pointer ::mem/pointer ::mem/pointer ::mem/int] ::mem/int)
+
+(ffi/defcfn mdb-cursor-del
+  "Delete current key/data pair.
+
+   NOTE: after a delete the cursor is left in a position from which a following
+   `MDB_NEXT` can SKIP an entry. Use `MDB_GET_CURRENT` to establish position
+   before stepping, or a delete-then-step sweep silently leaves every other
+   entry behind."
+  mdb_cursor_del [::mem/pointer ::mem/int] ::mem/int)
+
+;; Cursor ops. Values are the MDB_cursor_op enum from lmdb.h; the enum is
+;; positional, so these must stay in sync with the header rather than be
+;; guessed.
+(def ^:const MDB_FIRST       0)
+(def ^:const MDB_GET_CURRENT 4)
+(def ^:const MDB_LAST        6)
+(def ^:const MDB_NEXT        8)
+(def ^:const MDB_PREV       12)
+(def ^:const MDB_SET_KEY    16)
+(def ^:const MDB_SET_RANGE  17)
 
 ;; Error handling
 (ffi/defcfn mdb-strerror
@@ -493,6 +513,70 @@
          (catch Throwable t#
            (when-not @consumed?# (abort-write-txn ~txn-sym))
            (throw t#))))))
+
+;;; Cursors
+
+(defn open-cursor
+  "Open a cursor on `txn` (a ReadTxn or a WriteTxn). Caller must close it."
+  [{:keys [env txn-ptr]}]
+  (let [{:keys [dbi]} env
+        holder (get-pooled-ptr env)]
+    (try
+      (check-rc (mdb-cursor-open txn-ptr dbi holder) "mdb_cursor_open")
+      (mem/read-address holder 0)
+      (finally (return-pooled-ptr env holder)))))
+
+(defmacro with-cursor
+  "Execute body with a cursor open on `txn`, closing it on the way out.
+
+   Mirrors `with-write-txn`, NOT `with-read-txn`: the env read lock is held for
+   the cursor's whole life so close cannot munmap underneath it. (`with-read-txn`
+   omits this; do not copy it here.) `with-env-op` counts with an AtomicLong, so
+   nesting this inside `with-write-txn` is fine.
+
+   The cursor is closed BEFORE the enclosing transaction ends, which is required
+   for read txns and harmless for write txns.
+
+   Usage:
+     (with-read-txn [txn env]
+       (with-cursor [cur txn]
+         (cursor-seek cur key-bytes)))"
+  [[cursor-sym txn] & body]
+  `(let [txn# ~txn]
+     (with-env-op (:env txn#)
+       (let [~cursor-sym (open-cursor txn#)]
+         (try
+           ~@body
+           (finally (mdb-cursor-close ~cursor-sym)))))))
+
+(defmacro with-cursor-scope
+  "Bind `arena` to a confined Arena and `key-val`/`data-val` to MDB_vals in it.
+
+   Deliberately confined rather than allocated from the env's arena the way
+   `lmdb-keys` does: the env arena is never freed, so per-query scanning against
+   it grows the process without bound. Allocate once per scan, not per step."
+  [[arena-sym key-val-sym data-val-sym] & body]
+  `(with-open [~arena-sym (Arena/ofConfined)]
+     (let [~key-val-sym  (mem/alloc-instance MDB_val ~arena-sym)
+           ~data-val-sym (mem/alloc-instance MDB_val ~arena-sym)]
+       ~@body)))
+
+(defn cursor-get!
+  "Move `cursor` by `op`, returning true if positioned and false on MDB_NOTFOUND.
+
+   `key-bytes` is the input key for positioning ops (MDB_SET_RANGE, MDB_SET_KEY)
+   and nil otherwise. After a true return, read the position with `read-mdb-val`
+   on `key-val` / `data-val`.
+
+   Unlike `lmdb-keys`, this distinguishes MDB_NOTFOUND from a real error rather
+   than treating every non-zero rc as end-of-scan, which silently truncates."
+  [cursor-ptr arena key-val data-val op ^bytes key-bytes]
+  (when key-bytes (fill-mdb-val arena key-val key-bytes))
+  (let [rc (mdb-cursor-get cursor-ptr key-val data-val op)]
+    (cond
+      (zero? rc)           true
+      (= rc MDB_NOTFOUND)  false
+      :else                (do (check-rc rc "mdb_cursor_get") false))))
 
 (defn get-in-txn
   "Get value within a transaction (read or write). Returns byte array or nil."
