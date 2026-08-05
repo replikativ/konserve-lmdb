@@ -105,6 +105,12 @@ Each phase is independently shippable. 0–4 deliver the ordered keyspace in
 mode A only; 5 adds versioning on top and needs nothing from mode A that
 mode A does not already need for itself.
 
+**Status:** 0 ✅ · 1 ✅ · 2 ✅ · 3 ✅ · 4 ⬜ · 5 ⬜ — 50 tests, 444 assertions.
+Phases 0–3 are on `boring-support`; the ordered keyspace is live for new
+stores, and existing stores keep working as v1 with a warning. Phase 4 is the
+migration function plus the range API, and it is the point at which the
+freelist constraint under Risks stops being theoretical.
+
 ### Phase 0 — cursor primitives
 `native.clj`. Add op constants `MDB_SET_KEY` 16, `MDB_SET_RANGE` 17,
 `MDB_PREV` 12, `MDB_LAST` 6, `MDB_GET_CURRENT` 4; bind `mdb_cursor_put` and
