@@ -298,9 +298,34 @@
 
      ;; With NORDAHEAD flag for large datasets:
      (def store (connect-store \"/tmp/big-store\" :flags n/MDB_NORDAHEAD))"
-  [path & {:keys [map-size flags type-handlers]
+  [path & {:keys [map-size flags type-handlers] :as params
            :or {map-size +default-map-size+
                 flags 0}}]
+  ;; REFUSED, not ignored. This store bypasses DefaultStore entirely and uses
+  ;; its own buffer encoding, so it cannot honour a serializer, compressor or
+  ;; encryptor -- and silently accepting one is the failure mode konserve spent
+  ;; a release removing from the other backends. A caller who asks for boring
+  ;; here should be told it does not apply, not handed a store that quietly
+  ;; wrote something else.
+  ;;
+  ;; Checked directly rather than through konserve's
+  ;; `assert-encoding-supported!`, which defaults an unspecified serializer to
+  ;; :FressianSerializer before comparing -- so an empty supported-set would
+  ;; reject every caller, including the ones who asked for nothing. That helper
+  ;; fits a backend whose default IS supported; this one supports none.
+  (let [enc (merge (select-keys params [:default-serializer])
+                   (select-keys (:config params) [:compressor :encryptor])
+                   (select-keys (get-in params [:config :encoding])
+                                [:serializer :compressor :encryptor]))]
+    (when (seq enc)
+      (throw (ex-info (str "konserve-lmdb does not use konserve's serializer, "
+                           "compressor or encryptor: it stores values with its "
+                           "own buffer encoding, so " (pr-str (vec (keys enc)))
+                           " cannot be honoured. Use :type-handlers for custom "
+                           "types.")
+                      {:type :store-configuration-error
+                       :backend "konserve-lmdb"
+                       :requested enc}))))
   (let [dir (File. ^String path)]
     (when-not (.exists dir)
       (.mkdirs dir))
