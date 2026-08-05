@@ -3,7 +3,7 @@
 
    Compares:
    - Native LMDB (raw FFI calls)
-   - Direct API (store/put, store/get) - for high-performance use cases
+   - Direct API (store/put, store/get) - bytes in, bytes out; caller owns the codec
    - Konserve API (k/assoc, k/get) - full konserve compatibility
    - Datalevin raw KV - external reference
 
@@ -103,12 +103,20 @@
 
 ;;; Direct API benchmarks
 
+;; The Direct API is bytes-in/bytes-out -- the caller owns value encoding. These
+;; wrappers keep the buffer codec the benchmark has always used, so the measured
+;; work (and therefore the comparability of these numbers over time) is
+;; unchanged; dget goes through get-decode to preserve the zero-copy read that
+;; store/get used to do internally.
+(defn- dput [s k v] (store/put s k (buf/encode v)))
+(defn- dget [s k] (store/get-decode s k buf/decode-from))
+
 (defn bench-direct-put [path kvs]
   (let [s (store/connect-store path)]
     (try
       (let [mean-us (bench-and-report "direct put"
                       #(doseq [[k v] kvs]
-                         (store/put s k v)))]
+                         (dput s k v)))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
@@ -117,11 +125,11 @@
   (let [s (store/connect-store path)]
     (try
       ;; Populate first
-      (doseq [[k v] kvs] (store/put s k v))
+      (doseq [[k v] kvs] (dput s k v))
       (let [ks (keys kvs)
             mean-us (bench-and-report "direct get"
                       #(doseq [k ks]
-                         (store/get s k)))]
+                         (dget s k)))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
@@ -245,8 +253,8 @@
       (let [s (store/connect-store wp)]
         (dotimes [_ 10]
           (doseq [[k v] warmup-data]
-            (store/put s k v)
-            (store/get s k)))
+            (dput s k v)
+            (dget s k)))
         (store/release-store s))
       (delete-dir (io/file wp)))
     (println "")

@@ -100,22 +100,32 @@ For API usage (assoc, get, multi-assoc, keys, etc.), see the [konserve documenta
 
 ### Direct API (Maximum Performance)
 
-For performance-critical code, use the Direct API which bypasses konserve's metadata tracking:
+For performance-critical code, use the Direct API, which bypasses konserve's
+metadata tracking.
+
+**It is bytes in, bytes out — you choose the codec.** The store encodes *keys*,
+because it owns ordering; you encode *values*, because you own their semantics.
+Any encoder works: boring, nippy, protobuf, or raw bytes you assembled yourself.
 
 ```clojure
-(require '[konserve-lmdb.store :as lmdb])
+(require '[konserve-lmdb.store :as lmdb]
+         '[boring.core :as boring])
 
 (def store (lmdb/connect-store "/tmp/my-store"))
 
 ;; Direct put/get - no metadata wrapper, fastest possible
-(lmdb/put store :key {:data "value"})
-(lmdb/get store :key)
+(lmdb/put store :key (boring/encode {:data "value"}))
+(boring/decode (lmdb/get store :key))
 ;; => {:data "value"}
 
+;; Zero copy: decode-fn sees a ByteBuffer over LMDB's own mapping, inside the
+;; read transaction. Consume it -- it is not valid after this returns.
+(lmdb/get-decode store :key #(boring/decode (boring/segment-source %)))
+
 ;; Batch operations - single transaction
-(lmdb/multi-put store {:k1 "v1" :k2 "v2" :k3 "v3"})
-(lmdb/multi-get store [:k1 :k2 :k3])
-;; => {:k1 "v1", :k2 "v2", :k3 "v3"}
+(lmdb/multi-put store {:k1 (boring/encode "v1") :k2 (boring/encode "v2")})
+(lmdb/multi-get store [:k1 :k2])
+;; => {:k1 #object[[B ...], :k2 #object[[B ...]}
 
 (lmdb/del store :key)
 
@@ -269,11 +279,14 @@ clojure -M:bench
 
 ### Direct API (High Performance)
 
-- `(put store key value)` - Store value at key
-- `(get store key)` - Get value by key
+Bytes in, bytes out — the caller owns value encoding.
+
+- `(put store key value-bytes)` - Store bytes at key
+- `(get store key)` - Get value bytes by key, or nil
+- `(get-decode store key decode-fn)` - Zero-copy read; `decode-fn` gets a ByteBuffer valid only for the call
 - `(del store key)` - Delete key
-- `(multi-put store kvs)` - Store multiple key-value pairs atomically
-- `(multi-get store keys)` - Get multiple values
+- `(multi-put store kvs)` - Store multiple `[key value-bytes]` pairs atomically
+- `(multi-get store keys)` - Get multiple values as bytes
 
 ### Konserve Protocols
 

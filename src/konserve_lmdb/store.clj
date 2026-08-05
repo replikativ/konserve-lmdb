@@ -71,20 +71,21 @@
     (boring/encode value (boring-opts store))))
 
 (defn- store-encode
-  "Encode a value. boring unless the store asked for the legacy encoding.
+  "Encode a value. Always boring; the legacy format is read-only now.
 
   boring is smaller and faster on this shape -- measured against the buffer
   format on a 256-datom node, 2.6x faster to decode at half the size -- and it
   is the encoding konserve's other backends speak, so a type handler written
   once (datahike.cbor, persistent-sorted-set.cbor) works here too. The buffer
   format needed its own handler for every type, which is why datahike-lmdb
-  exists."
+  exists.
+
+  There was briefly a `:legacy-encoding?` option to keep writing the buffer
+  format. It shipped in no release and is gone: carrying a second write path
+  means every future change has to be made twice, and the read path below
+  already keeps existing stores working."
   ^bytes [store value]
-  (if (:legacy-encoding? store)
-    (if-let [registry (:type-handlers store)]
-      (buf/encode-with-registry registry value)
-      (buf/encode value))
-    (encode-boring store value)))
+  (encode-boring store value))
 
 (defn- legacy? [^bytes data-bytes]
   (and (pos? (alength data-bytes))
@@ -147,7 +148,7 @@
 ;;; Store record
 
 (defrecord LMDBStore [env ^String path locks write-hooks type-handlers
-                      registry legacy-encoding? index]
+                      registry index]
   p/PEDNKeyValueStore
   (-exists? [_ key opts]
     (async+sync (:sync? opts) *default-sync-translation*
@@ -391,7 +392,7 @@
 
      ;; With NORDAHEAD flag for large datasets:
      (def store (connect-store \"/tmp/big-store\" :flags n/MDB_NORDAHEAD))"
-  [path & {:keys [map-size flags type-handlers registry legacy-encoding? index] :as params
+  [path & {:keys [map-size flags type-handlers registry index] :as params
            :or {map-size +default-map-size+
                 flags 0}}]
   ;; REFUSED, not ignored. This store bypasses DefaultStore entirely and uses
@@ -434,7 +435,7 @@
           handlers (or type-handlers (buf/create-handler-registry [] {}))]
       ;; locks is always nil - we use LMDB transactions for atomicity
       ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
-      (->LMDBStore env path nil (atom {}) handlers registry legacy-encoding? index))))
+      (->LMDBStore env path nil (atom {}) handlers registry index))))
 
 (defn release-store
   "Release/close the LMDB store."
@@ -452,67 +453,70 @@
 ;;; - Use store's type-handlers for custom types
 ;;; - NOT compatible with konserve.core API
 
-(defn- make-decode-fn
-  "Create decode function for direct API that uses store's handlers."
-  [^LMDBStore store]
-  (if-let [registry (:type-handlers store)]
-    (fn [^java.nio.ByteBuffer buf]
-      (buf/decode-from* registry buf))
-    buf/decode-from))
+;;; Direct API
+;;;
+;;; BYTES IN, BYTES OUT. This API exists for callers who want raw speed and are
+;;; not using konserve's protocols, and choosing their codec for them is the
+;;; opposite of that. It previously hardcoded the buffer format -- it honoured a
+;;; user registry via :type-handlers, but only within that one format, so a
+;;; caller who wanted boring, nippy, protobuf or raw bytes could not have them.
+;;;
+;;; The split this establishes:
+;;;
+;;;   THE STORE OWNS KEY ENCODING, BECAUSE IT OWNS ORDERING.
+;;;   THE CALLER OWNS VALUE ENCODING, BECAUSE THEY OWN SEMANTICS.
+;;;
+;;; So keys stay structured under the store's encoding and values are opaque. A
+;;; caller wanting EDN can reach for boring or konserve.serializers directly;
+;;; one wanting to write straight through boring's write-indexed! no longer
+;;; pays a round trip through our encoder to do it.
 
 (defn get
-  "Get value by key. Zero-copy decode from LMDB mmap."
-  [^LMDBStore store key]
-  (let [env (:env store)
-        key-bytes (encode-key key)
-        decode-fn (make-decode-fn store)]
-    (n/lmdb-get-decode env key-bytes decode-fn)))
+  "Value bytes at `key`, or nil. Returns a copy, not a view into the mmap --
+   the mapping is only valid inside a transaction."
+  ^bytes [^LMDBStore store key]
+  (n/lmdb-get (:env store) (encode-key key)))
+
+(defn get-decode
+  "Zero-copy read: `decode-fn` is called with a ByteBuffer over LMDB's own
+   mapping, inside the read transaction.
+
+   The buffer is NOT valid after this returns, so decode-fn must consume it
+   rather than retain it."
+  [^LMDBStore store key decode-fn]
+  (n/lmdb-get-decode (:env store) (encode-key key) decode-fn))
 
 (defn put
-  "Store value at key. Returns the value."
-  [^LMDBStore store key val]
-  (let [env (:env store)
-        key-bytes (encode-key key)
-        encoded (if-let [registry (:type-handlers store)]
-                  (buf/encode-with-registry registry val)
-                  (buf/encode val))]
-    (n/lmdb-put env key-bytes encoded)
-    val))
+  "Store `value-bytes` at `key`. Returns the bytes."
+  [^LMDBStore store key ^bytes value-bytes]
+  (n/lmdb-put (:env store) (encode-key key) value-bytes)
+  value-bytes)
 
 (defn del
   "Delete key. Returns true if key existed."
   [^LMDBStore store key]
-  (let [env (:env store)
-        key-bytes (encode-key key)]
-    (n/lmdb-del env key-bytes)))
+  (n/lmdb-del (:env store) (encode-key key)))
 
 (defn multi-get
-  "Get multiple values in single transaction. Returns {key value} map."
+  "Get multiple values in a single transaction. Returns {key value-bytes},
+   omitting keys that are absent."
   [^LMDBStore store keys]
-  (let [env (:env store)
-        registry (:type-handlers store)]
+  (let [env (:env store)]
     (reduce (fn [acc key]
               (if-let [data-bytes (n/lmdb-get env (encode-key key))]
-                (assoc acc key (if registry
-                                 (buf/decode-with-registry registry data-bytes)
-                                 (buf/decode data-bytes)))
+                (assoc acc key data-bytes)
                 acc))
             {}
             keys)))
 
 (defn multi-put
-  "Store multiple key-value pairs in single transaction."
+  "Store multiple [key value-bytes] pairs in a single transaction."
   [^LMDBStore store kvs]
-  (let [env (:env store)
-        registry (:type-handlers store)
-        kv-pairs (mapv (fn [[key val]]
-                         [(encode-key key)
-                          (if registry
-                            (buf/encode-with-registry registry val)
-                            (buf/encode val))])
-                       kvs)]
-    (n/lmdb-multi-put env kv-pairs)
-    kvs))
+  (n/lmdb-multi-put (:env store)
+                    (mapv (fn [[key ^bytes value-bytes]]
+                            [(encode-key key) value-bytes])
+                          kvs))
+  kvs)
 
 (defn delete-store
   "Delete an LMDB store and all its data."

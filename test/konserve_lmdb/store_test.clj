@@ -173,18 +173,24 @@
           ;; Both are kept because both are real: blobs written before this
           ;; store spoke boring are still on disk and still decode.
           path (str "/tmp/konserve-lmdb-custom-type-test-" (UUID/randomUUID))
-          store (s/connect-store path :type-handlers registry
-                                 :legacy-encoding? true)]
+          store (s/connect-store path :type-handlers registry)]
       (try
-        ;; Store Point via konserve API - this works because buffer encoder handles it
-        (k/assoc store :point (->Point 100 200) {:sync? true})
+        ;; Written as legacy BYTES: the store no longer writes that format, but
+        ;; blobs already on disk still decode, and the buffer type handlers are
+        ;; what makes a custom type in one readable.
+        (s/put store :point
+               (buf/encode-with-registry
+                registry {:meta {:key :point :type :edn} :value (->Point 100 200)}))
         (let [result (k/get store :point nil {:sync? true})]
           (is (= 100 (:x result)))
           (is (= 200 (:y result)))
           (is (instance? Point result)))
 
         ;; Nested in collections
-        (k/assoc store :points [(->Point 1 2) (->Point 3 4)] {:sync? true})
+        (s/put store :points
+               (buf/encode-with-registry
+                registry {:meta {:key :points :type :edn}
+                          :value [(->Point 1 2) (->Point 3 4)]}))
         (let [result (k/get store :points nil {:sync? true})]
           (is (= 2 (count result)))
           (is (instance? Point (first result))))
@@ -291,10 +297,17 @@
             migration, exactly konserve's own model. A store holds a mix
             indefinitely and every read looks at the byte in front of it."
     (let [path (str "/tmp/klmdb-mixed-" (UUID/randomUUID))
-          legacy (s/connect-store path :legacy-encoding? true)]
+          ]
       (try
-        (k/assoc legacy :old {:written "before"} {:sync? true})
-        (s/release-store legacy)
+        ;; The legacy blob is written at the BYTE level rather than through a
+        ;; write-side option, because there no longer is one -- and asserting on
+        ;; bytes is the stronger test regardless: it pins the on-disk shape a
+        ;; pre-boring store actually has, instead of trusting a code path to
+        ;; still produce it.
+        (let [legacy (s/connect-store path)]
+          (s/put legacy :old (buf/encode {:meta {:key :old :type :edn}
+                                          :value {:written "before"}}))
+          (s/release-store legacy))
         (let [now (s/connect-store path)]
           (try
             (k/assoc now :new {:written "after"} {:sync? true})
