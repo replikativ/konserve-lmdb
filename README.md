@@ -142,11 +142,42 @@ own surface.
 
 ```clojure
 (s/scan store {:from "a" :to "m"})     ; lazy [key value] pairs, :to exclusive
-(s/scan store {:from "a" :to "m" :to-inclusive? true})
 (s/scan-keys store {:prefix ["user"]}) ; keys only -- reads no value pages
-(s/scan store {:limit 100})
-(s/reduce-range store (fn [acc [k v]] ...) init {:prefix ["user"]})
+(s/scan store {:reverse? true :limit 10})            ; latest 10
+(s/scan store {:key-pred #(str/starts-with? % "x")}) ; pushed to the cursor
 ```
+
+`scan` and `scan-keys` return a **Range**, which is `Seqable`, `IReduceInit`,
+`Counted` and `Sequential` — so `reduce`, `transduce`, `into`, `first`, `take`,
+`filter`, `some` and `count` all work on it directly. There is no parallel
+`range-filter`/`range-count`/`range-some` family to learn, and nothing to close.
+
+```clojure
+(reduce (fn [acc [k v]] ...) init (s/scan store {:prefix ["user"]}))
+(transduce (map second) + 0 (s/scan store))
+(count (s/scan-keys store {:prefix ["user"]}))   ; walks keys only
+```
+
+**Range spec**
+
+| key | meaning |
+|---|---|
+| `:from` / `:to` | bounds, as user keys |
+| `:from-inclusive?` | default `true` |
+| `:to-inclusive?` | default `false` |
+| `:prefix` | tuple keys starting with these elements |
+| `:reverse?` | walk descending |
+| `:key-pred` | predicate on the decoded key, applied at the cursor |
+| `:limit` | max entries |
+| `:chunk-size` | entries per read transaction (default 512) |
+
+`:from-inclusive?` and `:to-inclusive?` cover all nine of the usual range types
+(`:closed`, `:closed-open`, `:open`, `:open-closed`, `:at-least`,
+`:greater-than`, `:at-most`, `:less-than`, `:all`), and `:reverse?` doubles
+them.
+
+`:key-pred` is a **pushdown**: a key it rejects never has its value copied out
+of the mapping, let alone decoded.
 
 Prefix scans are **exact**: a scan for `["user"]` does not match `["users" 1]`,
 because the string terminator lands where `"users"` has its `s`.

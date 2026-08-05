@@ -628,22 +628,27 @@
 (defn- range-bounds
   "Resolve a range spec to [start-bytes end-bytes], both nullable.
 
-   :prefix   -- tuple keys starting with these elements
-   :from/:to -- explicit user keys, :from inclusive and :to EXCLUSIVE by
-                default, matching Clojure's own half-open conventions
-   :to-inclusive? true widens :to to cover every entry for that key."
-  [{:keys [prefix from to to-inclusive?] :as spec}]
-  (when (and prefix (or from to))
+   :prefix                 -- tuple keys starting with these elements
+   :from / :to             -- explicit user keys
+   :from-inclusive? (true) -- false excludes every entry for the :from key
+   :to-inclusive?  (false) -- true includes every entry for the :to key
+
+   Two flags rather than a range-type enum: every bounded interval is some
+   combination of them, since an exclusive bound is just the other end of that
+   key's group. Closed, half-open and open intervals, one-sided bounds, and the
+   unbounded scan all fall out of {} plus at most four keys."
+  [{:keys [prefix from to from-inclusive? to-inclusive?] :as spec
+    :or {from-inclusive? true}}]
+  (when (and prefix (or (find spec :from) (find spec :to)))
     (throw (ex-info "Range spec takes :prefix or :from/:to, not both"
                     {:type :store-configuration-error :spec spec})))
   (if prefix
     (let [p (kk/tuple-prefix prefix)]
       [p (kk/prefix-upper-bound p)])
-    [(when (some? (find spec :from)) (kk/store-key from))
-     (when (some? (find spec :to))
-       (if to-inclusive?
-         (kk/group-upper-bound to)
-         (kk/store-key to)))]))
+    [(when (find spec :from)
+       (if from-inclusive? (kk/store-key from) (kk/group-upper-bound from)))
+     (when (find spec :to)
+       (if to-inclusive? (kk/group-upper-bound to) (kk/store-key to)))]))
 
 (defn- scan-entries
   "Lazy [key-bytes value-bytes] over a range, in chunks.
@@ -652,18 +657,24 @@
    is that a scan is NOT a consistent snapshot: writes landing between chunks
    are visible. That is the deliberate trade, because the alternative pins
    LMDB's freelist for the scan's whole life and defeats collection."
-  [env start end values? chunk-size]
+  [env {:keys [start end reverse? chunk-size] :as opts}]
   (lazy-seq
-   (let [batch (n/scan-chunk env start end chunk-size values?)]
+   (let [batch (n/scan-chunk env (assoc opts :limit chunk-size))]
      (cond
        (empty? batch) nil
        (< (count batch) chunk-size) batch
-       :else (concat batch
-                     (scan-entries env
-                                   (n/key-successor (first (peek batch)))
-                                   end values? chunk-size))))))
+       :else
+       ;; Resume past the last entry seen. Forward that is last-key||0x00, the
+       ;; smallest key strictly greater. Backward it is the last key itself as
+       ;; the new EXCLUSIVE upper bound, since the scan wants keys below it.
+       (let [last-key (first (peek batch))]
+         (concat batch
+                 (scan-entries env
+                               (if reverse?
+                                 (assoc opts :end last-key)
+                                 (assoc opts :start (n/key-successor last-key))))))))))
 
-(deftype Range [env start end values? chunk-size decode-entry]
+(deftype Range [env opts decode-entry]
   ;; Seqable AND IReduceInit, rather than a `scan` function plus a parallel
   ;; `reduce-range` function. Implementing the interfaces is what makes the
   ;; whole of clojure.core work on a range -- reduce, transduce, into, first,
@@ -674,34 +685,42 @@
   ;; A Range holds NO RESOURCES and needs no closing: each chunk is its own
   ;; short read transaction. That falls out of the chunking that the freelist
   ;; forced, and it is why this can be a plain value rather than something the
-  ;; caller has to release.
+  ;; caller has to release. The usual alternatives are an eager range that must
+  ;; spill to disk on large results, or a lazy one that owns a cursor and has to
+  ;; be closed; chunking avoids both, at the cost of not being a consistent
+  ;; snapshot.
   clojure.lang.Seqable
-  (seq [_]
-    (seq (map decode-entry (scan-entries env start end values? chunk-size))))
+  (seq [_] (seq (map decode-entry (scan-entries env opts))))
 
   ;; The reduce path never builds the seq: it folds each chunk as it arrives, so
   ;; a reduction over a million entries allocates one chunk at a time.
   clojure.lang.IReduceInit
   (reduce [_ f init]
-    (loop [s start acc init]
-      (let [batch (n/scan-chunk env s end chunk-size values?)]
-        (if (empty? batch)
-          acc
-          ;; Hand-rolled inner loop because clojure.core/reduce UNWRAPS a
-          ;; `reduced`, which would lose the stop signal between chunks and
-          ;; quietly keep scanning.
-          (let [[acc' done?]
-                (loop [items (seq batch) acc acc]
-                  (if-not items
-                    [acc false]
-                    (let [r (f acc (decode-entry (first items)))]
-                      (if (reduced? r)
-                        [@r true]
-                        (recur (next items) r)))))]
-            (cond
-              done?                        acc'
-              (< (count batch) chunk-size) acc'
-              :else (recur (n/key-successor (first (peek batch))) acc')))))))
+    (let [{:keys [chunk-size reverse?]} opts]
+      (loop [o opts acc init]
+        (let [batch (n/scan-chunk env (assoc o :limit chunk-size))]
+          (if (empty? batch)
+            acc
+            ;; Hand-rolled inner loop because clojure.core/reduce UNWRAPS a
+            ;; `reduced`, which would lose the stop signal between chunks and
+            ;; quietly keep scanning.
+            (let [[acc' done?]
+                  (loop [items (seq batch) acc acc]
+                    (if-not items
+                      [acc false]
+                      (let [r (f acc (decode-entry (first items)))]
+                        (if (reduced? r)
+                          [@r true]
+                          (recur (next items) r)))))]
+              (cond
+                done?                        acc'
+                (< (count batch) chunk-size) acc'
+                :else
+                (let [last-key (first (peek batch))]
+                  (recur (if reverse?
+                           (assoc o :end last-key)
+                           (assoc o :start (n/key-successor last-key)))
+                         acc')))))))))
 
   ;; Counted because `count` on an otherwise collection-like thing throwing
   ;; UnsupportedOperationException is a papercut on undamaged data -- the same
@@ -712,17 +731,24 @@
   ;; ONLY even on an entry range, so it never touches a value page.
   clojure.lang.Counted
   (count [_]
-    (loop [s start n 0]
-      (let [batch (n/scan-chunk env s end chunk-size false)
-            n' (+ n (count batch))]
-        (if (< (count batch) chunk-size)
-          n'
-          (recur (n/key-successor (first (peek batch))) n')))))
+    (let [{:keys [chunk-size reverse?]} opts]
+      (loop [o (assoc opts :values? false) n 0]
+        (let [batch (n/scan-chunk env (assoc o :limit chunk-size))
+              n' (+ n (count batch))]
+          (if (< (count batch) chunk-size)
+            n'
+            (let [last-key (first (peek batch))]
+              (recur (if reverse?
+                       (assoc o :end last-key)
+                       (assoc o :start (n/key-successor last-key)))
+                     n')))))))
 
   clojure.lang.Sequential
 
   Object
-  (toString [_] (str "#konserve-lmdb/Range[" (if values? "entries" "keys") "]")))
+  (toString [_]
+    (str "#konserve-lmdb/Range[" (if (:values? opts) "entries" "keys")
+         (when (:reverse? opts) " reverse") "]")))
 
 (defn- make-range [^LMDBStore store spec values? decode-entry what]
   (assert-ordered! store what)
@@ -732,8 +758,17 @@
         ;; key opens with the tuple tag 0x2A, so it sorts last in the keyspace
         ;; and an exclusive end bound of 0xFF excludes it and nothing else.
         end (or end format-marker-key)
-        r (->Range (:env store) start end values?
-                   (:chunk-size spec default-chunk-size) decode-entry)]
+        kf (:key-format store)
+        ;; Pushed down to the cursor: a key the predicate rejects never has its
+        ;; value copied out of the mapping, let alone decoded.
+        key-pred (when-let [kp (:key-pred spec)]
+                   (fn [kb] (kp (decode-key kf kb))))
+        r (->Range (:env store)
+                   {:start start :end end :values? values?
+                    :reverse? (boolean (:reverse? spec))
+                    :key-pred key-pred
+                    :chunk-size (:chunk-size spec default-chunk-size)}
+                   decode-entry)]
     (if-let [n (:limit spec)] (take n r) r)))
 
 (defn scan

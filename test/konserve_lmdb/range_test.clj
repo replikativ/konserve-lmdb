@@ -1,6 +1,6 @@
 (ns konserve-lmdb.range-test
   "Ordered access and v1 -> v2 migration."
-  (:require [clojure.test :refer [deftest testing is]]
+  (:require [clojure.test :refer [deftest testing is are]]
             [konserve.core :as k]
             [konserve-lmdb.store :as s]
             [konserve-lmdb.migrate :as mig]
@@ -204,3 +204,67 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not format v1"
                             (mig/migrate-store! from to)))
       (finally (delete-dir (File. from)) (delete-dir (File. to))))))
+
+;;; Reverse scans, full range types, key pushdown
+
+(deftest reverse-scan
+  (testing "descending is a seek-to-end and step back, not the forward walk
+            reversed -- so it needs its own entry point and bound checks"
+    (with-store [store (zipmap ["a" "b" "c" "d" "e"] [1 2 3 4 5])]
+      (is (= ["e" "d" "c" "b" "a"] (vec (s/scan-keys store {:reverse? true}))))
+      (is (= [["e" 5] ["d" 4]]
+             (vec (s/scan store {:reverse? true :limit 2})))
+          "latest-N, the case reverse exists for")
+      (testing "bounded both ends"
+        (is (= ["d" "c" "b"]
+               (vec (s/scan-keys store {:from "b" :to "e" :reverse? true})))))
+      (testing "chunked, across every boundary"
+        (doseq [c [1 2 3 4 5 6]]
+          (is (= ["e" "d" "c" "b" "a"]
+                 (vec (s/scan-keys store {:reverse? true :chunk-size c})))
+              (str "chunk-size " c))))
+      (testing "reduce path too, which resumes independently of seq"
+        (is (= "edcba" (reduce str "" (s/scan-keys store {:reverse? true
+                                                          :chunk-size 2})))))
+      (testing "and count"
+        (is (= 5 (count (s/scan-keys store {:reverse? true :chunk-size 2}))))))))
+
+(deftest reverse-on-empty-and-single
+  (with-store [store {}]
+    (is (= [] (vec (s/scan-keys store {:reverse? true})))))
+  (with-store [store {"only" 1}]
+    (is (= ["only"] (vec (s/scan-keys store {:reverse? true}))))))
+
+(deftest all-nine-forward-range-types
+  (with-store [store (zipmap ["a" "b" "c" "d" "e"] (repeat 1))]
+    (are [expected spec] (= expected (vec (s/scan-keys store spec)))
+      ["a" "b" "c" "d" "e"] {}
+      ["b" "c" "d"]         {:from "b" :to "e"}
+      ["b" "c" "d" "e"]     {:from "b" :to "e" :to-inclusive? true}
+      ["c" "d"]             {:from "b" :to "e" :from-inclusive? false}
+      ["c" "d" "e"]         {:from "b" :to "e" :from-inclusive? false
+                             :to-inclusive? true}
+      ["b" "c" "d" "e"]     {:from "b"}
+      ["c" "d" "e"]         {:from "b" :from-inclusive? false}
+      ["a" "b"]             {:to "c"}
+      ["a" "b" "c"]         {:to "c" :to-inclusive? true})))
+
+(deftest key-predicate-is-pushed-down
+  (testing "a rejected key must not have its value decoded -- that is the
+            whole point of pushing the predicate to the cursor"
+    (with-store [store (zipmap ["a" "b" "c" "d"] [1 2 3 4])]
+      (is (= ["b" "d"] (vec (s/scan-keys store {:key-pred #{"b" "d"}}))))
+      (is (= [["b" 2] ["d" 4]] (vec (s/scan store {:key-pred #{"b" "d"}}))))
+      (testing "and it composes with bounds and direction"
+        (is (= ["d" "b"] (vec (s/scan-keys store {:key-pred #{"b" "d"}
+                                                  :reverse? true}))))))))
+
+(deftest key-predicate-does-not-decode-rejected-values
+  (testing "measured rather than asserted structurally: a value that would
+            throw on decode must never be decoded when its key is rejected"
+    (with-store [store {"good" 1}]
+      ;; a blob that is neither legacy nor valid boring
+      (s/put store "bad" (byte-array [0x7F 0x7F 0x7F]))
+      (is (= ["good"] (vec (s/scan-keys store {:key-pred #{"good"}}))))
+      (is (= [["good" 1]] (vec (s/scan store {:key-pred #{"good"}})))
+          "decoding \"bad\" would throw; the predicate must prevent it"))))

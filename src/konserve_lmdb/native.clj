@@ -590,36 +590,68 @@
         :else (recur (inc i))))))
 
 (defn scan-chunk
-  "Up to `limit` entries with `start` <= key < `end`, as [key-bytes value-bytes].
+  "Up to `:limit` entries in `[start, end)` as `[key-bytes value-bytes]`.
 
-   `start` nil means from the beginning; `end` nil means to the end. With
-   `values?` false the value is nil and never read, so a key-only scan touches
-   no value pages at all.
+   Opts:
+     :start :end  -- byte bounds, both nullable; :start inclusive, :end exclusive
+     :limit       -- max entries
+     :values?     -- false skips the value entirely, touching no value pages
+     :reverse?    -- walk descending, from :end back toward :start
+     :key-pred    -- predicate on raw key bytes; a rejected key never has its
+                     value copied or decoded
 
    ONE SHORT READ TRANSACTION, opened and closed inside this call. That is the
    point of chunking rather than exposing a cursor: LMDB reuses freed pages only
    once no read transaction older than the freeing transaction remains, so a
    scan that holds a single long-lived read txn PINS THE FREELIST and GC's freed
    pages are never reused -- the map grows precisely when collection was
-   supposed to stop it. Callers stitch chunks together instead."
-  [env ^bytes start ^bytes end limit values?]
-  (with-read-txn [txn env]
-    (with-cursor [cur txn]
-      (with-cursor-scope [ar kv dv]
-        (loop [acc (transient [])
-               n 0
-               first? true]
-          (if (>= n (long limit))
-            (persistent! acc)
-            (let [op (if first? (if start MDB_SET_RANGE MDB_FIRST) MDB_NEXT)
-                  found (cursor-get! cur ar kv dv op (when (and first? start) start))]
-              (if-not found
-                (persistent! acc)
-                (let [kb (read-mdb-val kv)]
-                  (if (and end (>= (ubcmp kb end) 0))
-                    (persistent! acc)
-                    (recur (conj! acc [kb (when values? (read-mdb-val dv))])
-                           (inc n) false)))))))))))
+   supposed to stop it. Callers stitch chunks together instead.
+
+   Descending is NOT the ascending walk reversed: it seeks to `end` and steps
+   back. MDB_SET_RANGE lands on the first key >= end, so one MDB_PREV gives the
+   last key < end; when `end` is past every key SET_RANGE reports NOTFOUND and
+   MDB_LAST is the entry point instead."
+  [env {:keys [^bytes start ^bytes end limit values? reverse? key-pred]}]
+  (let [limit (long limit)]
+    (with-read-txn [txn env]
+      (with-cursor [cur txn]
+        (with-cursor-scope [ar kv dv]
+          (loop [acc (transient [])
+                 n 0
+                 first? true]
+            (if (>= n limit)
+              (persistent! acc)
+              (let [[op seek]
+                    (cond
+                      (and first? reverse?) (if end [MDB_SET_RANGE end] [MDB_LAST nil])
+                      first?                (if start [MDB_SET_RANGE start] [MDB_FIRST nil])
+                      reverse?              [MDB_PREV nil]
+                      :else                 [MDB_NEXT nil])
+                    found (cursor-get! cur ar kv dv op seek)
+                    ;; Seeking to `end` lands ON or AFTER it, so step back once
+                    ;; to reach the first key actually inside the range. If
+                    ;; `end` is past every key, SET_RANGE fails and MDB_LAST is
+                    ;; the correct entry point.
+                    found (if (and first? reverse? end)
+                            (if found
+                              (cursor-get! cur ar kv dv MDB_PREV nil)
+                              (cursor-get! cur ar kv dv MDB_LAST nil))
+                            found)]
+                (if-not found
+                  (persistent! acc)
+                  (let [kb (read-mdb-val kv)
+                        out? (if reverse?
+                               (and start (< (ubcmp kb start) 0))
+                               (and end (>= (ubcmp kb end) 0)))]
+                    (cond
+                      out? (persistent! acc)
+                      ;; A rejected key costs a key copy and nothing else -- no
+                      ;; value copy, no value decode downstream.
+                      (and key-pred (not (key-pred kb)))
+                      (recur acc n false)
+                      :else
+                      (recur (conj! acc [kb (when values? (read-mdb-val dv))])
+                             (inc n) false))))))))))))
 
 (defn key-successor
   "The smallest key strictly greater than `k`.

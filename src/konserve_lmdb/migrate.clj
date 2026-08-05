@@ -84,7 +84,7 @@
           ;; chunk, not by the store.
           (let [total
                 (loop [start nil total 0]
-                  (let [batch (n/scan-chunk src start nil batch-size true)]
+                  (let [batch (n/scan-chunk src {:start start :limit batch-size :values? true})]
                     (if (empty? batch)
                       total
                       (let [pairs (mapv (fn [[^bytes kb ^bytes vb]]
@@ -103,7 +103,7 @@
                 ;; unfindable) is otherwise silent.
                 missing
                 (loop [start nil missing 0]
-                  (let [batch (n/scan-chunk src start nil batch-size false)]
+                  (let [batch (n/scan-chunk src {:start start :limit batch-size :values? false})]
                     (if (empty? batch)
                       missing
                       (let [gone (reduce (fn [acc [^bytes kb _]]
