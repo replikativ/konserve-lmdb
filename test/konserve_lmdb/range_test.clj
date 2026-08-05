@@ -307,3 +307,32 @@
         (is (some? e))
         (is (re-find #"Direct API" (ex-message e)))
         (is (= "raw" (:key (ex-data e))) "and it says WHICH key")))))
+
+(deftest migration-source-is-opened-read-only
+  (testing "the docstring claims the source is never written; MDB_RDONLY makes
+            LMDB enforce that rather than leaving it to convention"
+    (let [from (tmp-path) to (tmp-path)]
+      (try
+        (make-v1-store! from {"a" 1})
+        (let [before (.length (java.io.File. from "data.mdb"))]
+          (mig/migrate-store! from to)
+          (is (= before (.length (java.io.File. from "data.mdb")))
+              "source file untouched"))
+        (finally (delete-dir (File. from)) (delete-dir (File. to)))))))
+
+(deftest migration-honours-versioned-flag
+  (testing "omitting :versioned? from the marker made every migrated store
+            reopen as unversioned regardless of intent"
+    (let [from (tmp-path) to (tmp-path) to2 (tmp-path)]
+      (try
+        (make-v1-store! from {"a" 1})
+        (mig/migrate-store! from to)
+        (let [st (s/connect-store to)]
+          (try (is (false? (:versioned? st)) "default is unversioned")
+               (finally (s/release-store st))))
+        (mig/migrate-store! from to2 :versioned? true)
+        (let [st (s/connect-store to2)]
+          (try (is (true? (:versioned? st)) "and the flag is honoured")
+               (finally (s/release-store st))))
+        (finally (delete-dir (File. from)) (delete-dir (File. to))
+                 (delete-dir (File. to2)))))))

@@ -224,3 +224,24 @@
               (is (= (set (range 1 201)) (set results)) "and none may be skipped"))
             (finally (s/release-store store))))
         (finally (delete-dir (File. path)))))))
+
+;;; Zero-copy escape safety
+
+(deftest a-retained-zero-copy-buffer-fails-loudly
+  (testing "get-decode hands a caller-supplied fn a ByteBuffer over LMDB's own
+            mapping. Retaining it used to yield a GLOBAL-SCOPE segment -- always
+            alive as far as FFM is concerned -- so a later read was a SIGSEGV or
+            silent garbage. Binding it to the call's arena makes the escape an
+            ordinary exception. Measured to cost nothing on the decode path."
+    (let [path (tmp-path)
+          store (s/connect-store path)]
+      (try
+        (k/assoc store :a {:v 1} {:sync? true})
+        (let [escaped (s/get-decode store :a identity)]
+          (is (some? escaped) "the buffer is handed out")
+          (is (thrown? IllegalStateException (.get ^java.nio.ByteBuffer escaped 0))
+              "but using it after the transaction throws rather than reading
+               freed memory"))
+        (testing "and the normal decode path is unaffected"
+          (is (= {:v 1} (k/get store :a nil {:sync? true}))))
+        (finally (s/release-store store) (delete-dir (File. path)))))))

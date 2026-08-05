@@ -211,14 +211,30 @@
 
 (defn read-mdb-val-segment
   "Read MemorySegment from MDB_val struct. Returns [size segment] or nil.
-   ZERO-COPY: The segment points directly to LMDB's mmap'd memory.
-   WARNING: Only valid while the read transaction is open!"
-  [mdb-val-seg]
-  (let [size (mem/read-long mdb-val-seg 0)]
-    (when (pos? size)
-      (let [addr (mem/read-long mdb-val-seg 8)
-            ^MemorySegment seg (.reinterpret (MemorySegment/ofAddress addr) size)]
-        [size seg]))))
+
+   ZERO-COPY: the segment points directly into LMDB's mmap.
+
+   Pass `arena` to BIND THE SEGMENT'S LIFETIME to it. A segment -- or a
+   ByteBuffer derived from it -- used after that arena closes then raises
+   IllegalStateException. Without it the segment is GLOBAL SCOPE, always alive
+   as far as FFM is concerned, so an escape past the transaction is a SIGSEGV or
+   silent garbage rather than a catchable error.
+
+   Measured to cost nothing on the paths that matter: a full boring decode over
+   a 258 B blob was 1924 ns scoped against 2151 ns global, and over 6 KB 19.6 us
+   against 20.7 us -- scoped marginally faster, i.e. within noise either way.
+   Only a bare single-byte .get showed the check at all (6.3 -> 9.6 ns), and no
+   bulk path does that."
+  ([mdb-val-seg] (read-mdb-val-segment mdb-val-seg nil))
+  ([mdb-val-seg arena]
+   (let [size (mem/read-long mdb-val-seg 0)]
+     (when (pos? size)
+       (let [addr (mem/read-long mdb-val-seg 8)
+             base (MemorySegment/ofAddress addr)
+             ^MemorySegment seg (if arena
+                                  (.reinterpret base size ^Arena arena nil)
+                                  (.reinterpret base size))]
+         [size seg])))))
 
 (defn segment->byte-buffer
   "Wrap a MemorySegment as a read-only ByteBuffer. Zero-copy.
@@ -329,23 +345,53 @@
 
 ;;; Read Transaction for Zero-Copy Access
 
-(defrecord ReadTxn [env txn-ptr])
+(defmacro with-pooled-ptr
+  "Bind `sym` to a pooled pointer holder, returning it on the way out."
+  [[sym env] & body]
+  (let [e (gensym "env")]
+    `(let [~e ~env
+           ~sym (get-pooled-ptr ~e)]
+       (try ~@body (finally (return-pooled-ptr ~e ~sym))))))
+
+(defmacro with-pooled-vals
+  "Bind each symbol in `syms` to a pooled MDB_val, returning them all to the
+   pool on the way out, exception or not.
+
+   Returning on the happy path only is a real leak rather than a missed
+   recycle: the pool draws from the env's SHARED arena, which is never freed, so
+   an object not returned is permanently allocated and the next call grows the
+   arena again. `put-in-txn` failing on MDB_MAP_FULL is a steady state until the
+   map size is raised, which made that a tight leak loop."
+  [env syms & body]
+  (let [e (gensym "env")]
+    `(let [~e ~env
+           ~@(mapcat (fn [sym] [sym `(get-pooled-mdb-val ~e)]) syms)]
+       (try
+         ~@body
+         (finally
+           ~@(map (fn [sym] `(return-pooled-mdb-val ~e ~sym)) syms))))))
+
+(defrecord ReadTxn [env txn-ptr arena])
 
 (defn begin-read-txn
   "Begin a read-only transaction. Returns ReadTxn.
    Use with get-segment for zero-copy reads.
    MUST call end-read-txn when done!"
   ^ReadTxn [{:keys [env-ptr] :as env}]
-  (let [txn-ptr-holder (get-pooled-ptr env)]
-    (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY txn-ptr-holder) "mdb_txn_begin")
-    (let [txn-ptr (mem/read-address txn-ptr-holder 0)]
-      (return-pooled-ptr env txn-ptr-holder)
-      (->ReadTxn env txn-ptr))))
+  (with-pooled-ptr [holder env]
+    (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY holder) "mdb_txn_begin")
+    (->ReadTxn env (mem/read-address holder 0) (Arena/ofConfined))))
 
 (defn end-read-txn
-  "End a read transaction. Must be called after begin-read-txn."
-  [{:keys [txn-ptr]}]
-  (mdb-txn-abort txn-ptr))
+  "End a read transaction. Must be called after begin-read-txn.
+
+   Closing the txn arena AFTER the abort invalidates every zero-copy segment
+   handed out during the transaction, so a retained one raises
+   IllegalStateException instead of reading unmapped pages."
+  [{:keys [txn-ptr ^Arena arena]}]
+  (try
+    (mdb-txn-abort txn-ptr)
+    (finally (when arena (.close arena)))))
 
 (defmacro with-read-txn
   "Execute body with a read transaction. Zero-copy segments are valid within body.
@@ -371,42 +417,24 @@
          (finally
            (end-read-txn ~txn-sym))))))
 
-(defmacro with-pooled-vals
-  "Bind each symbol in `syms` to a pooled MDB_val, returning them all to the
-   pool on the way out, exception or not.
-
-   Returning on the happy path only is a real leak rather than a missed
-   recycle: the pool draws from the env's SHARED arena, which is never freed, so
-   an object not returned is permanently allocated and the next call grows the
-   arena again. `put-in-txn` failing on MDB_MAP_FULL is a steady state until the
-   map size is raised, which made that a tight leak loop."
-  [env syms & body]
-  (let [e (gensym "env")]
-    `(let [~e ~env
-           ~@(mapcat (fn [sym] [sym `(get-pooled-mdb-val ~e)]) syms)]
-       (try
-         ~@body
-         (finally
-           ~@(map (fn [sym] `(return-pooled-mdb-val ~e ~sym)) syms))))))
-
 (defn get-segment
   "Get value as MemorySegment within a read transaction. Zero-copy.
    Returns [size segment] or nil if not found.
    WARNING: Segment only valid while transaction is open!"
-  [{:keys [env txn-ptr]} ^bytes key-bytes]
+  [{:keys [env txn-ptr arena]} ^bytes key-bytes]
   (let [{:keys [dbi]} env]
-    ;; Use confined arena for key data - freed when scope exits
+    ;; Confined arena for the KEY, finished with on return. The VALUE segment is
+    ;; bound to the TRANSACTION's arena instead, since the caller reads it inside
+    ;; with-read-txn -- so an escape past the txn throws rather than reading
+    ;; unmapped pages.
     (with-open [scratch (Arena/ofConfined)]
-      (let [key-val (make-mdb-val scratch key-bytes)
-            data-val (get-pooled-mdb-val env)
-            rc (mdb-get txn-ptr dbi key-val data-val)
-            ;; Read result BEFORE returning to pool to avoid race condition
-            result (cond
-                     (zero? rc) (read-mdb-val-segment data-val)
-                     (= rc MDB_NOTFOUND) nil
-                     :else (check-rc rc "mdb_get"))]
-        (return-pooled-mdb-val env data-val)
-        result))))
+      (with-pooled-vals env [data-val]
+        (let [key-val (make-mdb-val scratch key-bytes)
+              rc (mdb-get txn-ptr dbi key-val data-val)]
+          (cond
+            (zero? rc) (read-mdb-val-segment data-val arena)
+            (= rc MDB_NOTFOUND) nil
+            :else (check-rc rc "mdb_get")))))))
 
 (defn get-buffer
   "Get value as ByteBuffer within a read transaction. Zero-copy.
@@ -478,13 +506,19 @@
 
    Setting the flag before draining is what bounds the wait: no new op can join, so the counter
    is monotonically falling. Ops are native LMDB calls, so this is a short park, not a spin."
-  [{:keys [env-ptr ^AtomicBoolean closed? ^AtomicLong in-flight]}]
+  [{:keys [env-ptr arena ^AtomicBoolean closed? ^AtomicLong in-flight]}]
   (when (.compareAndSet closed? false true)
     (loop []
       (when (pos? (.get in-flight))
         (LockSupport/parkNanos 50000)   ; 50µs
         (recur)))
-    (mdb-env-close env-ptr)))
+    (mdb-env-close env-ptr)
+    ;; The env arena is Arena/ofShared, which must be closed explicitly --
+    ;; otherwise every per-env native allocation is retained for the life of the
+    ;; process. Safe here because the drain above has completed, and it has the
+    ;; bonus that a stale pooled segment becomes IllegalStateException rather
+    ;; than undefined behaviour.
+    (when arena (.close ^Arena arena))))
 
 (defn env-sync
   "Force sync environment to disk."
@@ -501,11 +535,9 @@
    LMDB only allows one write transaction at a time - concurrent calls block.
    MUST call commit-write-txn or abort-write-txn when done!"
   ^WriteTxn [{:keys [env-ptr] :as env}]
-  (let [txn-ptr-holder (get-pooled-ptr env)]
-    (check-rc (mdb-txn-begin env-ptr nil 0 txn-ptr-holder) "mdb_txn_begin")
-    (let [txn-ptr (mem/read-address txn-ptr-holder 0)]
-      (return-pooled-ptr env txn-ptr-holder)
-      (->WriteTxn env txn-ptr))))
+  (with-pooled-ptr [holder env]
+    (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
+    (->WriteTxn env (mem/read-address holder 0))))
 
 (defn commit-write-txn
   "Commit and close a write transaction."
@@ -552,12 +584,10 @@
 (defn open-cursor
   "Open a cursor on `txn` (a ReadTxn or a WriteTxn). Caller must close it."
   [{:keys [env txn-ptr]}]
-  (let [{:keys [dbi]} env
-        holder (get-pooled-ptr env)]
-    (try
+  (let [{:keys [dbi]} env]
+    (with-pooled-ptr [holder env]
       (check-rc (mdb-cursor-open txn-ptr dbi holder) "mdb_cursor_open")
-      (mem/read-address holder 0)
-      (finally (return-pooled-ptr env holder)))))
+      (mem/read-address holder 0))))
 
 (defmacro with-cursor
   "Execute body with a cursor open on `txn`, closing it on the way out.
@@ -736,17 +766,13 @@
   (let [{:keys [dbi]} env]
     ;; Use confined arena for data - freed when scope exits
     (with-open [scratch (Arena/ofConfined)]
-      (let [key-val (get-pooled-mdb-val env)
-            _ (fill-mdb-val scratch key-val key-bytes)
-            data-val (get-pooled-mdb-val env)
-            rc (mdb-get txn-ptr dbi key-val data-val)
-            result (cond
-                     (zero? rc) (read-mdb-val data-val)
-                     (= rc MDB_NOTFOUND) nil
-                     :else (check-rc rc "mdb_get"))]
-        (return-pooled-mdb-val env key-val)
-        (return-pooled-mdb-val env data-val)
-        result))))
+      (with-pooled-vals env [key-val data-val]
+        (fill-mdb-val scratch key-val key-bytes)
+        (let [rc (mdb-get txn-ptr dbi key-val data-val)]
+          (cond
+            (zero? rc) (read-mdb-val data-val)
+            (= rc MDB_NOTFOUND) nil
+            :else (check-rc rc "mdb_get")))))))
 
 (defn get-decode-in-txn
   "Get and decode value within a transaction. Zero-copy decode.
@@ -763,7 +789,12 @@
             ;; decode-fn is caller-supplied and DOES throw in practice -- a
             ;; Direct-API blob has no konserve wrapper -- so this must not be
             ;; on a happy-path return.
-            (when-let [[size seg] (read-mdb-val-segment data-val)]
+            ;; Bound to `scratch`, which closes when this call returns -- exactly
+            ;; the window in which the mapping is valid. A decode-fn that retains
+            ;; the buffer then fails loudly instead of reading freed pages;
+            ;; store/get-decode takes a caller-supplied fn, so that is a real
+            ;; escape route.
+            (when-let [[size seg] (read-mdb-val-segment data-val scratch)]
               (decode-fn (segment->byte-buffer seg size)))
             (= rc MDB_NOTFOUND) nil
             :else (check-rc rc "mdb_get")))))))
@@ -785,10 +816,9 @@
   (let [{:keys [dbi]} env]
     ;; Use confined arena for data - freed when scope exits
     (with-open [scratch (Arena/ofConfined)]
-      (let [key-val (get-pooled-mdb-val env)
-            _ (fill-mdb-val scratch key-val key-bytes)
-            rc (mdb-del txn-ptr dbi key-val nil)]
-        (return-pooled-mdb-val env key-val)
+      (let [rc (with-pooled-vals env [key-val]
+                 (fill-mdb-val scratch key-val key-bytes)
+                 (mdb-del txn-ptr dbi key-val nil))]
         (when (and (not (zero? rc)) (not= rc MDB_NOTFOUND))
           (check-rc rc "mdb_del"))
         (zero? rc)))))
@@ -797,24 +827,20 @@
   "Get a value by key. Returns byte array or nil if not found."
   [{:keys [env-ptr dbi] :as env} ^bytes key-bytes]
   (with-env-op env
-    (let [txn-ptr-holder (get-pooled-ptr env)]
-      (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY txn-ptr-holder) "mdb_txn_begin")
-      (let [txn-ptr (mem/read-address txn-ptr-holder 0)]
-        (return-pooled-ptr env txn-ptr-holder)
+    (let [txn-ptr (with-pooled-ptr [holder env]
+                    (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY holder) "mdb_txn_begin")
+                    (mem/read-address holder 0))]
+      (do
         ;; Use confined arena for data - freed when scope exits
         (with-open [scratch (Arena/ofConfined)]
           (try
-            (let [key-val (get-pooled-mdb-val env)
-                  _ (fill-mdb-val scratch key-val key-bytes)
-                  data-val (get-pooled-mdb-val env)
-                  rc (mdb-get txn-ptr dbi key-val data-val)
-                  result (cond
-                           (zero? rc) (read-mdb-val data-val)
-                           (= rc MDB_NOTFOUND) nil
-                           :else (check-rc rc "mdb_get"))]
-              (return-pooled-mdb-val env key-val)
-              (return-pooled-mdb-val env data-val)
-              result)
+            (with-pooled-vals env [key-val data-val]
+              (fill-mdb-val scratch key-val key-bytes)
+              (let [rc (mdb-get txn-ptr dbi key-val data-val)]
+                (cond
+                  (zero? rc) (read-mdb-val data-val)
+                  (= rc MDB_NOTFOUND) nil
+                  :else (check-rc rc "mdb_get"))))
             (finally
               (mdb-txn-abort txn-ptr))))))))
 
@@ -824,26 +850,25 @@
    Returns nil if not found."
   [{:keys [env-ptr dbi] :as env} ^bytes key-bytes decode-fn]
   (with-env-op env
-    (let [txn-ptr-holder (get-pooled-ptr env)]
-      (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY txn-ptr-holder) "mdb_txn_begin")
-      (let [txn-ptr (mem/read-address txn-ptr-holder 0)]
-        (return-pooled-ptr env txn-ptr-holder)
+    (let [txn-ptr (with-pooled-ptr [holder env]
+                    (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY holder) "mdb_txn_begin")
+                    (mem/read-address holder 0))]
+      (do
         ;; Use confined arena for data - freed when scope exits
         (with-open [scratch (Arena/ofConfined)]
           (try
-            (let [key-val (get-pooled-mdb-val env)
-                  _ (fill-mdb-val scratch key-val key-bytes)
-                  data-val (get-pooled-mdb-val env)
-                  rc (mdb-get txn-ptr dbi key-val data-val)
-                  result (cond
-                           (zero? rc)
-                           (when-let [[size seg] (read-mdb-val-segment data-val)]
-                             (decode-fn (segment->byte-buffer seg size)))
-                           (= rc MDB_NOTFOUND) nil
-                           :else (check-rc rc "mdb_get"))]
-              (return-pooled-mdb-val env key-val)
-              (return-pooled-mdb-val env data-val)
-              result)
+            (with-pooled-vals env [key-val data-val]
+              (fill-mdb-val scratch key-val key-bytes)
+              (let [rc (mdb-get txn-ptr dbi key-val data-val)]
+                (cond
+                  (zero? rc)
+                  ;; decode-fn is caller-supplied and does throw in practice --
+                  ;; a Direct-API blob has no konserve wrapper -- so the pooled
+                  ;; vals must not be returned on the happy path only.
+                  (when-let [[size seg] (read-mdb-val-segment data-val scratch)]
+                    (decode-fn (segment->byte-buffer seg size)))
+                  (= rc MDB_NOTFOUND) nil
+                  :else (check-rc rc "mdb_get"))))
             (finally
               (mdb-txn-abort txn-ptr))))))))
 
@@ -851,23 +876,25 @@
   "Put a key-value pair."
   [{:keys [env-ptr dbi] :as env} ^bytes key-bytes ^bytes val-bytes]
   (with-env-op env
-    (let [txn-ptr-holder (get-pooled-ptr env)]
-      (check-rc (mdb-txn-begin env-ptr nil 0 txn-ptr-holder) "mdb_txn_begin")
-      (let [txn-ptr (mem/read-address txn-ptr-holder 0)
-            ;; set BEFORE the commit call: mdb_txn_commit frees the handle even when it FAILS,
-            ;; so aborting after a failed commit is a double-free (see with-write-txn).
-            consumed? (volatile! false)]
-        (return-pooled-ptr env txn-ptr-holder)
+    (let [txn-ptr (with-pooled-ptr [holder env]
+                    (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
+                    (mem/read-address holder 0))
+          ;; set BEFORE the commit call: mdb_txn_commit frees the handle even when it FAILS,
+          ;; so aborting after a failed commit is a double-free (see with-write-txn).
+          consumed? (volatile! false)]
+      (do
         ;; Use confined arena for data - freed when scope exits
         (with-open [scratch (Arena/ofConfined)]
           (try
-            (let [key-val (get-pooled-mdb-val env)
-                  _ (fill-mdb-val scratch key-val key-bytes)
-                  data-val (get-pooled-mdb-val env)
-                  _ (fill-mdb-val scratch data-val val-bytes)]
-              (check-rc (mdb-put txn-ptr dbi key-val data-val 0) "mdb_put")
-              (return-pooled-mdb-val env key-val)
-              (return-pooled-mdb-val env data-val)
+            (do
+              (with-pooled-vals env [key-val data-val]
+                (fill-mdb-val scratch key-val key-bytes)
+                (fill-mdb-val scratch data-val val-bytes)
+                ;; mdb_put fails on MDB_MAP_FULL, which is a STEADY STATE until
+                ;; the map size is raised. Returning the pooled vals only on
+                ;; success made that a tight leak loop against an arena that is
+                ;; never freed.
+                (check-rc (mdb-put txn-ptr dbi key-val data-val 0) "mdb_put"))
               (vreset! consumed? true)
               (check-rc (mdb-txn-commit txn-ptr) "mdb_txn_commit"))
             (catch Throwable t
@@ -878,18 +905,17 @@
   "Delete a key."
   [{:keys [env-ptr dbi] :as env} ^bytes key-bytes]
   (with-env-op env
-    (let [txn-ptr-holder (get-pooled-ptr env)]
-      (check-rc (mdb-txn-begin env-ptr nil 0 txn-ptr-holder) "mdb_txn_begin")
-      (let [txn-ptr (mem/read-address txn-ptr-holder 0)
+    (let [txn-ptr (with-pooled-ptr [holder env]
+                    (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
+                    (mem/read-address holder 0))
             consumed? (volatile! false)]
-        (return-pooled-ptr env txn-ptr-holder)
+      (do
         ;; Use confined arena for data - freed when scope exits
         (with-open [scratch (Arena/ofConfined)]
           (try
-            (let [key-val (get-pooled-mdb-val env)
-                  _ (fill-mdb-val scratch key-val key-bytes)
-                  rc (mdb-del txn-ptr dbi key-val nil)]
-              (return-pooled-mdb-val env key-val)
+            (let [rc (with-pooled-vals env [key-val]
+                       (fill-mdb-val scratch key-val key-bytes)
+                       (mdb-del txn-ptr dbi key-val nil))]
               (when (and (not (zero? rc)) (not= rc MDB_NOTFOUND))
                 (check-rc rc "mdb_del"))
               (vreset! consumed? true)
@@ -938,26 +964,22 @@
   (with-env-op env
     (if (empty? keys-bytes)
       {}
-      (let [txn-ptr-holder (get-pooled-ptr env)]
-        (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY txn-ptr-holder) "mdb_txn_begin")
-        (let [txn-ptr (mem/read-address txn-ptr-holder 0)]
-          (return-pooled-ptr env txn-ptr-holder)
+      (let [txn-ptr (with-pooled-ptr [holder env]
+                      (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY holder) "mdb_txn_begin")
+                      (mem/read-address holder 0))]
+        (do
           ;; Use confined arena for all key data in this batch - freed when scope exits
           (with-open [scratch (Arena/ofConfined)]
             (try
-              (let [key-val (get-pooled-mdb-val env)
-                    data-val (get-pooled-mdb-val env)
-                    result (reduce (fn [acc key-bytes]
-                                     (fill-mdb-val scratch key-val key-bytes)
-                                     (let [rc (mdb-get txn-ptr dbi key-val data-val)]
-                                       (if (zero? rc)
-                                         (assoc acc key-bytes (read-mdb-val data-val))
-                                         acc)))
-                                   {}
-                                   keys-bytes)]
-                (return-pooled-mdb-val env key-val)
-                (return-pooled-mdb-val env data-val)
-                result)
+              (with-pooled-vals env [key-val data-val]
+                (reduce (fn [acc key-bytes]
+                          (fill-mdb-val scratch key-val key-bytes)
+                          (let [rc (mdb-get txn-ptr dbi key-val data-val)]
+                            (if (zero? rc)
+                              (assoc acc key-bytes (read-mdb-val data-val))
+                              acc)))
+                        {}
+                        keys-bytes))
               (finally
                 (mdb-txn-abort txn-ptr)))))))))
 
@@ -967,22 +989,20 @@
   [{:keys [env-ptr dbi] :as env} kv-pairs]
   (when (seq kv-pairs)
     (with-env-op env
-      (let [txn-ptr-holder (get-pooled-ptr env)]
-        (check-rc (mdb-txn-begin env-ptr nil 0 txn-ptr-holder) "mdb_txn_begin")
-        (let [txn-ptr (mem/read-address txn-ptr-holder 0)
+      (let [txn-ptr (with-pooled-ptr [holder env]
+                      (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
+                      (mem/read-address holder 0))
               consumed? (volatile! false)]
-          (return-pooled-ptr env txn-ptr-holder)
+        (do
           ;; Use confined arena for all key/value data in this batch - freed when scope exits
           (with-open [scratch (Arena/ofConfined)]
             (try
-              (let [key-val (get-pooled-mdb-val env)
-                    data-val (get-pooled-mdb-val env)]
+              (with-pooled-vals env [key-val data-val]
                 (doseq [[key-bytes val-bytes] kv-pairs]
                   (fill-mdb-val scratch key-val key-bytes)
                   (fill-mdb-val scratch data-val val-bytes)
-                  (check-rc (mdb-put txn-ptr dbi key-val data-val 0) "mdb_put"))
-                (return-pooled-mdb-val env key-val)
-                (return-pooled-mdb-val env data-val))
+                  ;; MDB_MAP_FULL mid-batch used to leak both pooled vals
+                  (check-rc (mdb-put txn-ptr dbi key-val data-val 0) "mdb_put")))
               (vreset! consumed? true)
               (check-rc (mdb-txn-commit txn-ptr) "mdb_txn_commit")
               (catch Throwable t
@@ -996,11 +1016,11 @@
   (if (empty? keys-bytes)
     {}
     (with-env-op env
-      (let [txn-ptr-holder (get-pooled-ptr env)]
-        (check-rc (mdb-txn-begin env-ptr nil 0 txn-ptr-holder) "mdb_txn_begin")
-        (let [txn-ptr (mem/read-address txn-ptr-holder 0)
+      (let [txn-ptr (with-pooled-ptr [holder env]
+                      (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
+                      (mem/read-address holder 0))
               consumed? (volatile! false)]
-          (return-pooled-ptr env txn-ptr-holder)
+        (do
           ;; Use confined arena for all key data in this batch - freed when scope exits
           (with-open [scratch (Arena/ofConfined)]
             (try

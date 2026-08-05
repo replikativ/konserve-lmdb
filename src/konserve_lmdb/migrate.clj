@@ -47,6 +47,7 @@
      :type-handlers -- buffer handler registry, for custom types in v1 blobs
      :registry      -- boring registry, for writing those types back out
      :batch-size    -- entries per write transaction (default 10 000)
+     :versioned?    -- create the target as a versioned store (default false)
      :progress-fn   -- called with the running entry count after each batch
 
    Returns `{:entries n :verified true}`. Leaves the source untouched: swap and
@@ -56,13 +57,18 @@
    registry to write. That is the one place a caller cannot avoid supplying two,
    and a decode failure aborts loudly rather than silently writing an
    UnknownRecord in place of the real value."
-  [from-path to-path & {:keys [type-handlers registry batch-size progress-fn]
+  [from-path to-path & {:keys [type-handlers registry batch-size progress-fn
+                               versioned?]
                         :or {batch-size 10000}}]
   (when (.exists (File. ^String to-path))
     (throw (ex-info (str "Target " to-path " already exists. Migration writes a "
                          "NEW store; point it at a fresh path.")
                     {:type :konserve-lmdb/migration-error :path to-path})))
-  (let [src (n/open-env from-path {})]
+  ;; MDB_RDONLY, so the docstring's claim that the source is never written is
+  ;; enforced by LMDB rather than by convention. A read-only env also does not
+  ;; take the writer lock, so a migration can run against a store another
+  ;; process is still writing.
+  (let [src (n/open-env from-path :flags n/MDB_RDONLY)]
     (try
       (when-not (v1-store? src)
         (throw (ex-info (str "Store at " from-path " is not format v1 -- it "
@@ -74,8 +80,12 @@
         (try
           ;; The marker goes in FIRST, so an interrupted run leaves an obviously
           ;; incomplete v2 store rather than an ambiguous one.
+          ;; :versioned? must be written explicitly. Omitting it made every
+          ;; migrated store reopen as unversioned regardless of intent, since
+          ;; detect-format! reads the flag from the marker.
           (n/lmdb-put dst s/format-marker-key
-                      (boring/encode {:format-version s/current-format-version}))
+                      (boring/encode {:format-version s/current-format-version
+                                      :versioned? (boolean versioned?)}))
           ;; STREAMED, one chunk at a time. `lmdb-keys` would materialise every
           ;; key in the store into a single vector -- and again for the
           ;; verification pass -- while also allocating from the env's arena,
