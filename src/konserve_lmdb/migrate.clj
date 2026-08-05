@@ -102,17 +102,17 @@
                 ;; and the failure it catches (a key that re-encoded to something
                 ;; unfindable) is otherwise silent.
                 missing
-                (loop [start nil missing 0]
+                (loop [start nil missing (long 0)]
                   (let [batch (n/scan-chunk src {:start start :limit batch-size :values? false})]
                     (if (empty? batch)
                       missing
                       (let [gone (reduce (fn [acc [^bytes kb _]]
                                            (if (n/lmdb-get dst (kk/store-key (buf/decode kb)))
                                              acc (inc acc)))
-                                         missing batch)]
+                                         (long missing) batch)]
                         (if (< (count batch) batch-size)
                           gone
-                          (recur (n/key-successor (first (peek batch))) gone))))))]
+                          (recur (n/key-successor (first (peek batch))) (long gone)))))))]
             (when (pos? missing)
               (throw (ex-info (str missing " of " total " keys are not readable "
                                    "in the migrated store. The target is "

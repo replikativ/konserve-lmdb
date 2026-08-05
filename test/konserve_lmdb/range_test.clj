@@ -268,3 +268,42 @@
       (is (= ["good"] (vec (s/scan-keys store {:key-pred #{"good"}}))))
       (is (= [["good" 1]] (vec (s/scan store {:key-pred #{"good"}})))
           "decoding \"bad\" would throw; the predicate must prevent it"))))
+
+;;; Sharp edges found by probing the API in the REPL
+
+(deftest range-spec-refuses-unknown-keys
+  (testing "a misspelled :reverse or :form silently returned the WHOLE store in
+            the wrong order -- options accepted and ignored is the failure mode
+            this codebase keeps finding"
+    (with-store [store {"a" 1 "b" 2}]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown range spec"
+                            (s/scan-keys store {:reverse true})))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown range spec"
+                            (s/scan-keys store {:form "a"})))
+      (is (= ["a" "b"] (vec (s/scan-keys store {:reverse? false})))
+          "correctly spelled keys still work"))))
+
+(deftest range-spec-refuses-bad-chunk-size
+  (testing ":chunk-size 0 silently returned an EMPTY range over a populated store"
+    (with-store [store {"a" 1 "b" 2}]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"chunk-size"
+                            (s/scan-keys store {:chunk-size 0})))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"chunk-size"
+                            (s/scan-keys store {:chunk-size -5}))))))
+
+(deftest range-spec-refuses-non-sequential-prefix
+  (with-store [store {["a" 1] :x}]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"prefix"
+                          (s/scan-keys store {:prefix "a"})))))
+
+(deftest scan-over-a-direct-api-blob-names-the-key
+  (testing "the raw failure was a byte-level codec message naming neither the
+            key nor the cause"
+    (with-store [store {"kv" 1}]
+      ;; Arbitrary bytes are often VALID CBOR -- "not a konserve blob" decodes
+      ;; to a string -- so the check has to be structural, not a codec failure.
+      (s/put store "raw" (.getBytes "not a konserve blob" "UTF-8"))
+      (let [e (try (doall (s/scan store)) nil (catch Exception e e))]
+        (is (some? e))
+        (is (re-find #"Direct API" (ex-message e)))
+        (is (= "raw" (:key (ex-data e))) "and it says WHICH key")))))

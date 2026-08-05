@@ -458,3 +458,37 @@
               (finally (s/release-store copy)))))
         (finally (s/release-store store)
                  (delete-dir (File. path)) (delete-dir (File. target)))))))
+
+;;; Store-level versioned API (symmetry with scan/get)
+
+(deftest store-level-versioned-reads-decode
+  (testing "v/latest takes an env and returns raw bytes; the store-level
+            wrappers take a store and decode, matching scan and get"
+    (with-vstore [store]
+      (k/assoc store :a {:gen 0} {:sync? true})
+      (let [at (s/current-sequence store)]
+        (k/assoc store :a {:gen 1} {:sync? true})
+        (is (= {:gen 1} (s/latest store :a)))
+        (is (= {:gen 0} (s/as-of store :a at)))
+        (is (= [{:gen 1} {:gen 0}] (mapv second (s/history store :a))))
+        (testing "a tombstone is visible in history and hidden from latest"
+          (k/dissoc store :a {:sync? true})
+          (is (nil? (s/latest store :a)))
+          (is (= ::s/deleted (second (first (s/history store :a))))))))))
+
+(deftest store-level-gc-and-current-sequence
+  (with-vstore [store]
+    (dotimes [i 6] (k/assoc store :a i {:sync? true}))
+    (let [reg (v/pin-registry)
+          r (s/gc! store reg {:parallelism 2})]
+      (is (pos? (:collected r)))
+      (is (= 5 (s/latest store :a)))
+      (is (= 1 (count (s/history store :a)))))))
+
+(deftest current-sequence-never-repeats
+  (testing "it ALLOCATES rather than peeking: a peeked sequence could be handed
+            to a later write, and a pin taken on it would protect the wrong point"
+    (with-vstore [store]
+      (let [xs (repeatedly 5 #(s/current-sequence store))]
+        (is (apply distinct? xs))
+        (is (= xs (sort xs)))))))

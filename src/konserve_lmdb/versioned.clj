@@ -403,4 +403,4 @@
                              (do (doseq [^bytes kb victims] (n/del-in-txn txn kb))
                                  [(+ c (count victims)) sk])))
                          [0 0] todo))]
-           (recur remaining (+ collected c) (+ skipped sk))))))))
+           (recur remaining (+ collected (long c)) (+ skipped (long sk)))))))))

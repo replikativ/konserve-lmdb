@@ -746,6 +746,34 @@
                     {:type :store-configuration-error :backend "konserve-lmdb"
                      :path (:path store) :key-format :v1}))))
 
+(def ^:private range-spec-keys
+  #{:from :to :from-inclusive? :to-inclusive? :prefix :reverse? :key-pred
+    :limit :chunk-size})
+
+(defn- validate-spec!
+  "Refuse a spec this range cannot honour.
+
+   A misspelled `:reverse` or `:form` silently returns the WHOLE store in the
+   wrong order rather than erroring, and that is the failure mode this codebase
+   keeps finding: options accepted and ignored. Same reason connect-store
+   refuses a serializer it cannot honour."
+  [spec]
+  (when-let [unknown (seq (remove range-spec-keys (keys spec)))]
+    (throw (ex-info (str "Unknown range spec key(s) " (pr-str (vec unknown))
+                         ". Supported: " (pr-str (sort range-spec-keys)))
+                    {:type :store-configuration-error :spec spec})))
+  (when-let [c (:chunk-size spec)]
+    (when-not (and (integer? c) (pos? c))
+      ;; chunk-size 0 silently returned an EMPTY range over a populated store
+      (throw (ex-info (str ":chunk-size must be a positive integer, got " (pr-str c))
+                      {:type :store-configuration-error :spec spec}))))
+  (when-let [p (:prefix spec)]
+    (when-not (sequential? p)
+      (throw (ex-info (str ":prefix must be a sequence of tuple elements, got "
+                           (pr-str p))
+                      {:type :store-configuration-error :spec spec}))))
+  spec)
+
 (defn- range-bounds
   "Resolve a range spec to [start-bytes end-bytes], both nullable.
 
@@ -896,6 +924,7 @@
 
 (defn- make-range [^LMDBStore store spec values? decode-entry what]
   (assert-ordered! store what)
+  (validate-spec! spec)
   (let [[start end] (range-bounds spec)
         ;; An unbounded scan stops BEFORE the reserved space rather than
         ;; filtering per entry -- see `reserved-lower-bound`.
@@ -935,7 +964,33 @@
   ([^LMDBStore store spec]
    (let [kf (:key-format store)]
      (make-range store spec true
-                 (fn [[kb vb]] [(decode-key kf kb) (:value (store-decode store vb))])
+                 (fn [[kb vb]]
+                   (let [key (decode-key kf kb)]
+                     [key (try (let [data (store-decode store vb)]
+                                 ;; A Direct-API blob can DECODE FINE and still
+                                 ;; be meaningless here -- arbitrary bytes are
+                                 ;; often valid CBOR. So check for the konserve
+                                 ;; wrapper structurally rather than relying on
+                                 ;; the codec to fail. -get-in makes the same
+                                 ;; check for the same reason.
+                                 (when-not (and (map? data) (contains? data :meta))
+                                   (throw (ex-info "no konserve metadata wrapper" {})))
+                                 (:value data))
+                               (catch Exception e
+                                 ;; Almost always a Direct-API blob: those carry
+                                 ;; no {:meta ... :value ...} wrapper, so the
+                                 ;; codec fails with a byte-level message that
+                                 ;; names neither the key nor the cause.
+                                 (throw (ex-info
+                                         (str "Could not decode the value at key "
+                                              (pr-str key)
+                                              ". If it was written with the Direct "
+                                              "API (store/put), it has no konserve "
+                                              "metadata wrapper and cannot be read "
+                                              "by scan -- use store/get, and keep "
+                                              "the two APIs in separate stores.")
+                                         {:type :konserve-lmdb/undecodable-value
+                                          :key key} e))))]))
                  "scan"))))
 
 (defn scan-keys
@@ -947,6 +1002,52 @@
   ([^LMDBStore store spec]
    (let [kf (:key-format store)]
      (make-range store spec false (fn [[kb _]] (decode-key kf kb)) "scan-keys"))))
+
+(defn current-sequence
+  "Allocate and return the store's current sequence.
+
+   Needed to take a pin or run GC. This ALLOCATES rather than peeking, so the
+   value is guaranteed not to be reused by a later write -- a peeked sequence
+   could be handed out again and a pin taken on it would protect the wrong
+   point."
+  ^long [^LMDBStore store]
+  (n/with-write-txn [txn (:env store)] (next-sequence! txn)))
+
+(defn latest
+  "The current value of `key` in a versioned store, decoded. Nil if absent or
+   tombstoned."
+  [^LMDBStore store key]
+  (when-let [vb (current-value-bytes store key)]
+    (:value (store-decode store vb))))
+
+(defn as-of
+  "The value of `key` as of `pin`, decoded. Nil if it did not exist then.
+
+   `pin` is a `Pin` from `with-pin` or a bare sequence. A Pin that has outlived
+   its lease throws rather than answering."
+  [^LMDBStore store key pin]
+  (when-let [[_ vb] (v/as-of (:env store) key pin)]
+    (when-not (v/tombstone? vb) (:value (store-decode store vb)))))
+
+(defn history
+  "Every version of `key`, newest first, as `[sequence value]` with values
+   decoded. A tombstone appears as `[sequence ::deleted]`."
+  [^LMDBStore store key]
+  (mapv (fn [[sq vb]] [sq (if vb (:value (store-decode store vb)) ::deleted)])
+        (v/history (:env store) key)))
+
+(defn gc!
+  "Collect versions no live pin can reach. See `konserve-lmdb.versioned/gc!`
+   for options; this fills in the current sequence."
+  ([store registry] (gc! store registry {}))
+  ([^LMDBStore store registry opts]
+   (v/gc! (:env store) registry (current-sequence store) opts)))
+
+(defn compact!
+  "Copy this store to `path`, omitting free pages. The only way to return space
+   to the OS -- `gc!` frees pages for reuse but never shrinks the file."
+  [^LMDBStore store ^String path]
+  (n/compact-to! (:env store) path))
 
 (defn delete-store
   "Delete an LMDB store and all its data."
