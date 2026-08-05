@@ -186,3 +186,26 @@
         (finally
           (s/release-store store)
           (delete-dir (java.io.File. path)))))))
+
+(deftest refuses-an-encoding-it-cannot-honour
+  (testing "this store bypasses DefaultStore and uses its own buffer encoding,
+            so it cannot honour a serializer, compressor or encryptor. Silently
+            accepting one is the failure konserve spent a release removing from
+            the other backends: a caller who asks for boring here must be told
+            it does not apply, not handed a store that quietly wrote something
+            else."
+    (let [dir (str "/tmp/klmdb-enc-" (System/nanoTime))]
+      (testing "asking for nothing still works"
+        (let [s (s/connect-store dir)]
+          (is (some? s))
+          (s/release-store s)))
+      (testing "the old top-level spelling is refused"
+        (is (= :store-configuration-error
+               (:type (ex-data (try (s/connect-store (str dir "-a")
+                                                     :default-serializer :BoringSerializer)
+                                    (catch Exception e e)))))))
+      (testing "and so is :config :encoding"
+        (is (= :store-configuration-error
+               (:type (ex-data (try (s/connect-store (str dir "-b")
+                                                     :config {:encoding {:serializer :BoringSerializer}})
+                                    (catch Exception e e))))))))))
