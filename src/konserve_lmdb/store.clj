@@ -51,6 +51,25 @@
 (defn- boring-opts [store]
   {:registry (or (:registry store) (boring/tag-registry))})
 
+(defn- encode-boring
+  "boring bytes for `value`, indexed when the store asks.
+
+  An index makes a stored blob NAVIGABLE -- `boring.nav` reaches one key
+  without materialising the rest -- which is what lets a scan project a field
+  out of every blob without decoding any of them whole.
+
+  It is not free here the way it is in konserve's filestore, because indexing
+  forces `:stringref false` and LMDB has no compressor to claw that back.
+  Measured on datom-shaped content: +27% raw at 200 records, +25% at 5 000,
+  against +3.7% and -0.7% once zstd is in the stack. The index FRAME itself is
+  +0.9%; the cost is giving up stringref. So this is off by default and worth
+  turning on where the filesystem compresses underneath, or where scanning
+  matters more than footprint."
+  ^bytes [store value]
+  (if-let [stride (:index store)]
+    (boring/encode-indexed value (assoc (boring-opts store) :index stride))
+    (boring/encode value (boring-opts store))))
+
 (defn- store-encode
   "Encode a value. boring unless the store asked for the legacy encoding.
 
@@ -65,7 +84,7 @@
     (if-let [registry (:type-handlers store)]
       (buf/encode-with-registry registry value)
       (buf/encode value))
-    (boring/encode value (boring-opts store))))
+    (encode-boring store value)))
 
 (defn- legacy? [^bytes data-bytes]
   (and (pos? (alength data-bytes))
@@ -128,7 +147,7 @@
 ;;; Store record
 
 (defrecord LMDBStore [env ^String path locks write-hooks type-handlers
-                      registry legacy-encoding?]
+                      registry legacy-encoding? index]
   p/PEDNKeyValueStore
   (-exists? [_ key opts]
     (async+sync (:sync? opts) *default-sync-translation*
@@ -372,7 +391,7 @@
 
      ;; With NORDAHEAD flag for large datasets:
      (def store (connect-store \"/tmp/big-store\" :flags n/MDB_NORDAHEAD))"
-  [path & {:keys [map-size flags type-handlers registry legacy-encoding?] :as params
+  [path & {:keys [map-size flags type-handlers registry legacy-encoding? index] :as params
            :or {map-size +default-map-size+
                 flags 0}}]
   ;; REFUSED, not ignored. This store bypasses DefaultStore entirely and uses
@@ -415,7 +434,7 @@
           handlers (or type-handlers (buf/create-handler-registry [] {}))]
       ;; locks is always nil - we use LMDB transactions for atomicity
       ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
-      (->LMDBStore env path nil (atom {}) handlers registry legacy-encoding?))))
+      (->LMDBStore env path nil (atom {}) handlers registry legacy-encoding? index))))
 
 (defn release-store
   "Release/close the LMDB store."
