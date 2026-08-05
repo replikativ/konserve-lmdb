@@ -105,12 +105,21 @@ Each phase is independently shippable. 0–4 deliver the ordered keyspace in
 mode A only; 5 adds versioning on top and needs nothing from mode A that
 mode A does not already need for itself.
 
-**Status:** 0 ✅ · 1 ✅ · 2 ✅ · 3 ✅ · 4 ✅ · 5 ⬜ — 66 tests, 498 assertions.
-Phases 0–4 are on `boring-support`. The ordered keyspace is live for new
+**Status:** 0 ✅ · 1 ✅ · 2 ✅ · 3 ✅ · 4 ✅ · 5 ✅ — 101 tests, 615 assertions.
+All phases are on `boring-support`. The ordered keyspace is live for new
 stores, existing stores keep working as v1 with a warning, `migrate-store!`
-upgrades them, and `scan`/`scan-keys`/`reduce-range` are available and refuse on
-v1. The freelist constraint under Risks is resolved: scans are chunked into
-short read transactions, so they cannot pin the freelist. Only mode B remains.
+upgrades them, and `scan`/`scan-keys` (plus reverse, full interval coverage and
+key pushdown) refuse on v1. Mode B is wired through the konserve protocols with
+tombstones, pins and a converging GC.
+
+The freelist constraint under Risks is resolved: scans are chunked into short
+read transactions, so they cannot pin the freelist.
+
+Two things stated in the plan remain deliberately unbuilt, both noted in the
+source rather than forgotten: a **cross-process pin registry** (the current one
+is in-process, so multi-process deployments must not run GC unattended) and
+**value-level pushdown** via `boring.nav` projection, which is the real answer
+to filtering on value content without decoding.
 
 ### Phase 0 — cursor primitives
 `native.clj`. Add op constants `MDB_SET_KEY` 16, `MDB_SET_RANGE` 17,
