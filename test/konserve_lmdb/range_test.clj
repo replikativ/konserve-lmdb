@@ -1,0 +1,188 @@
+(ns konserve-lmdb.range-test
+  "Ordered access and v1 -> v2 migration."
+  (:require [clojure.test :refer [deftest testing is]]
+            [konserve.core :as k]
+            [konserve-lmdb.store :as s]
+            [konserve-lmdb.migrate :as mig]
+            [konserve-lmdb.native :as n]
+            [konserve-lmdb.buffer :as buf])
+  (:import [java.io File]
+           [java.util UUID]))
+
+(defn- tmp-path [] (str "/tmp/klmdb-rng-" (UUID/randomUUID)))
+
+(defn- delete-dir [^File dir]
+  (when (.exists dir)
+    (doseq [^File f (.listFiles dir)] (.delete f))
+    (.delete dir)))
+
+(defmacro with-store [[sym & [entries]] & body]
+  `(let [path# (tmp-path)]
+     (try
+       (let [~sym (s/connect-store path#)]
+         (try
+           (doseq [[k# v#] ~entries] (k/assoc ~sym k# v# {:sync? true}))
+           ~@body
+           (finally (s/release-store ~sym))))
+       (finally (delete-dir (File. path#))))))
+
+;;; scan
+
+(deftest scan-whole-store-is-ordered
+  (with-store [store (zipmap (shuffle ["z" "aa" "a" "b" "zz" "ab" "" "aaa"])
+                             (repeat 1))]
+    (is (= ["" "a" "aa" "aaa" "ab" "b" "z" "zz"] (vec (s/scan-keys store))))
+    (is (= ["" "a" "aa" "aaa" "ab" "b" "z" "zz"]
+           (mapv first (s/scan store))))))
+
+(deftest scan-range-is-half-open
+  (with-store [store (zipmap ["a" "b" "c" "d" "e"] (repeat 1))]
+    (testing ":from inclusive, :to exclusive"
+      (is (= ["b" "c" "d"] (vec (s/scan-keys store {:from "b" :to "e"})))))
+    (testing ":to-inclusive? widens it"
+      (is (= ["b" "c" "d" "e"]
+             (vec (s/scan-keys store {:from "b" :to "e" :to-inclusive? true})))))
+    (testing "open ends"
+      (is (= ["c" "d" "e"] (vec (s/scan-keys store {:from "c"}))))
+      (is (= ["a" "b"] (vec (s/scan-keys store {:to "c"})))))))
+
+(deftest scan-returns-values
+  (with-store [store {"a" {:n 1} "b" {:n 2} "c" {:n 3}}]
+    (is (= [["a" {:n 1}] ["b" {:n 2}]]
+           (vec (s/scan store {:from "a" :to "c"}))))))
+
+(deftest scan-limit
+  (with-store [store (zipmap ["a" "b" "c" "d" "e"] (repeat 1))]
+    (is (= ["a" "b"] (vec (s/scan-keys store {:limit 2}))))))
+
+(deftest scan-numeric-keys-order-numerically
+  (with-store [store (zipmap (shuffle [-100 -5 -1 0 1 5 100 1000]) (repeat 1))]
+    (is (= [-100 -5 -1 0 1 5 100 1000] (vec (s/scan-keys store)))
+        "negatives first -- the v1 encoding sorted them last")))
+
+;;; prefix
+
+(deftest prefix-scan-on-tuple-keys
+  (with-store [store {["user" 1] :a ["user" 2] :b ["user" 3] :c
+                      ["post" 1] :d ["users" 1] :e}]
+    (is (= [["user" 1] ["user" 2] ["user" 3]]
+           (vec (s/scan-keys store {:prefix ["user"]}))))))
+
+(deftest prefix-does-not-bleed-into-longer-strings
+  (testing "the string terminator makes the prefix EXACT: \"users\" must not
+            match a scan for \"user\", which is the classic prefix-scan bug"
+    (with-store [store {["user" 1] :a ["users" 1] :b ["userx" 1] :c ["use" 1] :d}]
+      (is (= [["user" 1]] (vec (s/scan-keys store {:prefix ["user"]}))))
+      (is (= [["use" 1]] (vec (s/scan-keys store {:prefix ["use"]})))))))
+
+(deftest prefix-and-from-to-are-exclusive
+  (with-store [store {["a" 1] :x}]
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (doall (s/scan-keys store {:prefix ["a"] :from ["a"]}))))))
+
+;;; chunking
+
+(deftest chunked-scan-crosses-boundaries-exactly-once
+  (testing "a chunked scan must not drop or repeat entries at a chunk edge --
+            the resume key is last-key||0x00, which is the smallest key strictly
+            greater than the last one seen"
+    (with-store [store (zipmap (map #(format "k%04d" %) (range 1000)) (repeat 1))]
+      (doseq [chunk [1 2 3 7 999 1000 1001]]
+        (let [ks (vec (s/scan-keys store {:chunk-size chunk}))]
+          (is (= 1000 (count ks)) (str "chunk-size " chunk " lost or repeated"))
+          (is (= ks (sort ks)) (str "chunk-size " chunk " broke ordering"))
+          (is (apply distinct? ks) (str "chunk-size " chunk " repeated a key")))))))
+
+(deftest scan-is-lazy
+  (with-store [store (zipmap (map #(format "k%04d" %) (range 500)) (repeat 1))]
+    (is (= 3 (count (take 3 (s/scan-keys store {:chunk-size 2})))))))
+
+;;; reduce-range
+
+(deftest reduce-range-honours-reduced
+  (with-store [store (zipmap ["a" "b" "c" "d"] [1 2 3 4])]
+    (is (= 3 (s/reduce-range store (fn [acc [_ v]] (+ acc v)) 0 {:to "c"})))
+    (is (= :stop (s/reduce-range store (fn [_ _] (reduced :stop)) 0 {})))))
+
+;;; the marker never surfaces
+
+(deftest marker-is-invisible-to-scans
+  (with-store [store {"a" 1 "b" 2}]
+    (is (= ["a" "b"] (vec (s/scan-keys store))))
+    (is (= 2 (count (s/scan store))))))
+
+;;; v1 refusal
+
+(deftest ordered-access-refuses-on-v1
+  (testing "on a v1 store a range scan would return a plausible WRONG set
+            rather than fail, so it must refuse instead"
+    (let [path (tmp-path)]
+      (try
+        (.mkdirs (File. ^String path))
+        (let [env (n/open-env path {})]
+          (try
+            (n/lmdb-put env (buf/encode :old)
+                        (buf/encode {:meta {:key :old :type :edn} :value 1}))
+            (finally (n/close-env env))))
+        (let [store (s/connect-store path)]
+          (try
+            (is (= :v1 (:key-format store)))
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"needs format v2"
+                                  (s/scan store)))
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"needs format v2"
+                                  (s/scan-keys store)))
+            (finally (s/release-store store))))
+        (finally (delete-dir (File. path)))))))
+
+;;; migration
+
+(defn- make-v1-store! [path entries]
+  (.mkdirs (File. ^String path))
+  (let [env (n/open-env path {})]
+    (try
+      (doseq [[k v] entries]
+        (n/lmdb-put env (buf/encode k)
+                    (buf/encode {:meta {:key k :type :edn} :value v})))
+      (finally (n/close-env env)))))
+
+(deftest migration-produces-a-working-v2-store
+  (let [from (tmp-path) to (tmp-path)
+        entries {"a" {:n 1} "z" {:n 2} "aa" {:n 3} :kw {:n 4} 7 {:n 5}}]
+    (try
+      (make-v1-store! from entries)
+      (let [result (mig/migrate-store! from to)]
+        (is (= 5 (:entries result)))
+        (is (:verified result)))
+      (let [store (s/connect-store to)]
+        (try
+          (is (= :v2 (:key-format store)) "the migrated store is v2")
+          (doseq [[k v] entries]
+            (is (= v (k/get store k nil {:sync? true})) (str "value for " (pr-str k))))
+          (testing "and it is now ordered, which is the point"
+            (is (= ["a" "aa" "z"] (vec (s/scan-keys store {:from "a" :to "zz"})))))
+          (finally (s/release-store store))))
+      (testing "the source is left untouched"
+        (let [store (s/connect-store from :format :v1)]
+          (try
+            (is (= {:n 1} (k/get store "a" nil {:sync? true})))
+            (finally (s/release-store store)))))
+      (finally (delete-dir (File. from)) (delete-dir (File. to))))))
+
+(deftest migration-refuses-an-existing-target
+  (let [from (tmp-path) to (tmp-path)]
+    (try
+      (make-v1-store! from {"a" 1})
+      (.mkdirs (File. ^String to))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"already exists"
+                            (mig/migrate-store! from to)))
+      (finally (delete-dir (File. from)) (delete-dir (File. to))))))
+
+(deftest migration-refuses-a-v2-source
+  (let [from (tmp-path) to (tmp-path)]
+    (try
+      (let [store (s/connect-store from)]
+        (k/assoc store "a" 1 {:sync? true})
+        (s/release-store store))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not format v1"
+                            (mig/migrate-store! from to)))
+      (finally (delete-dir (File. from)) (delete-dir (File. to))))))

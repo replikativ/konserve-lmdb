@@ -311,6 +311,37 @@
          (let [b (bit-and (aget landed n) 0xff)]
            (or (= b terminator) (= b version-slot))))))
 
+(defn tuple-prefix
+  "Byte prefix shared by every store key whose user key is a tuple starting with
+   `elems`.
+
+   The string terminator is what makes this EXACT rather than approximate:
+   `[\"user\"]` encodes to `... 26 'user' 00`, and `[\"users\" 1]` has `73` where
+   that `00` sits, so it falls outside the range instead of matching. Without
+   the terminator a prefix scan for `user` would also return `users`."
+  ^bytes [elems]
+  (let [out (ByteArrayOutputStream. 32)]
+    (.write out tag-vector)   ; the store key's own tuple wrapper
+    (.write out tag-vector)   ; the user key, itself a tuple
+    (doseq [e elems] (encode-into! out e))
+    (.toByteArray out)))
+
+(defn prefix-upper-bound
+  "Exclusive upper bound for a byte prefix: increment the last byte that is not
+   0xFF and drop everything after it.
+
+   Nil when every byte is 0xFF, meaning the range runs to the end of the
+   keyspace -- there is no larger prefix."
+  [^bytes p]
+  (loop [i (dec (alength p))]
+    (cond
+      (neg? i) nil
+      (= 0xFF (bit-and (aget p i) 0xff)) (recur (dec i))
+      :else (let [out (byte-array (inc i))]
+              (System/arraycopy p 0 out 0 (inc i))
+              (aset out i (unchecked-byte (inc (bit-and (aget p i) 0xff))))
+              out))))
+
 (defn store-key->user-key
   "Recover the user key from a store key, ignoring any version slot."
   [^bytes bs]

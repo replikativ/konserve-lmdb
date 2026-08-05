@@ -600,6 +600,106 @@
                             kvs)))
   kvs)
 
+;;; Ordered access
+;;;
+;;; konserve's protocols have no range or prefix query -- PEDNKeyValueStore is
+;;; get/assoc/dissoc/keys -- so ordered access comes through konserve-lmdb's own
+;;; surface. It is the reason format v2 exists: on a v1 store the byte order is
+;;; (type, length, content), so a range scan would return a plausible WRONG set
+;;; rather than fail, and these refuse rather than do that.
+
+(def ^:private default-chunk-size 512)
+
+(defn- assert-ordered! [^LMDBStore store what]
+  (when (identical? :v1 (:key-format store))
+    (throw (ex-info (str what " needs format v2: this store's keys are not "
+                         "order-preserving, so the result would be a plausible "
+                         "wrong set rather than an error. Migrate the store "
+                         "first.")
+                    {:type :store-configuration-error :backend "konserve-lmdb"
+                     :path (:path store) :key-format :v1}))))
+
+(defn- range-bounds
+  "Resolve a range spec to [start-bytes end-bytes], both nullable.
+
+   :prefix   -- tuple keys starting with these elements
+   :from/:to -- explicit user keys, :from inclusive and :to EXCLUSIVE by
+                default, matching Clojure's own half-open conventions
+   :to-inclusive? true widens :to to cover every entry for that key."
+  [{:keys [prefix from to to-inclusive?] :as spec}]
+  (when (and prefix (or from to))
+    (throw (ex-info "Range spec takes :prefix or :from/:to, not both"
+                    {:type :store-configuration-error :spec spec})))
+  (if prefix
+    (let [p (kk/tuple-prefix prefix)]
+      [p (kk/prefix-upper-bound p)])
+    [(when (some? (find spec :from)) (kk/store-key from))
+     (when (some? (find spec :to))
+       (if to-inclusive?
+         (kk/group-upper-bound to)
+         (kk/store-key to)))]))
+
+(defn- scan-entries
+  "Lazy [key-bytes value-bytes] over a range, in chunks.
+
+   Each chunk is its own short read transaction -- see `n/scan-chunk`. The cost
+   is that a scan is NOT a consistent snapshot: writes landing between chunks
+   are visible. That is the deliberate trade, because the alternative pins
+   LMDB's freelist for the scan's whole life and defeats collection."
+  [env start end values? chunk-size]
+  (lazy-seq
+   (let [batch (n/scan-chunk env start end chunk-size values?)]
+     (cond
+       (empty? batch) nil
+       (< (count batch) chunk-size) batch
+       :else (concat batch
+                     (scan-entries env
+                                   (n/key-successor (first (peek batch)))
+                                   end values? chunk-size))))))
+
+(defn scan
+  "Ordered `[user-key value]` pairs over a range. Lazy.
+
+   (scan store {:prefix [:user]})
+   (scan store {:from \"a\" :to \"m\"})
+   (scan store {})                     ; the whole store, in key order
+
+   :from is inclusive, :to exclusive; pass :to-inclusive? true to include every
+   entry for the :to key. `:limit` bounds the result."
+  ([store] (scan store {}))
+  ([^LMDBStore store spec]
+   (assert-ordered! store "scan")
+   (let [[start end] (range-bounds spec)
+         xs (->> (scan-entries (:env store) start end true
+                               (:chunk-size spec default-chunk-size))
+                 (remove (fn [[kb _]] (marker-key? kb)))
+                 (map (fn [[kb vb]]
+                        [(decode-key (:key-format store) kb)
+                         (:value (store-decode store vb))])))]
+     (if-let [n (:limit spec)] (take n xs) xs))))
+
+(defn scan-keys
+  "Ordered user keys over a range. Lazy.
+
+   Reads no value pages at all, so a prefix scan over a million entries touches
+   only key bytes -- this is the operation the encoding pays for twice over."
+  ([store] (scan-keys store {}))
+  ([^LMDBStore store spec]
+   (assert-ordered! store "scan-keys")
+   (let [[start end] (range-bounds spec)
+         xs (->> (scan-entries (:env store) start end false
+                               (:chunk-size spec default-chunk-size))
+                 (remove (fn [[kb _]] (marker-key? kb)))
+                 (map (fn [[kb _]] (decode-key (:key-format store) kb))))]
+     (if-let [n (:limit spec)] (take n xs) xs))))
+
+(defn reduce-range
+  "Reduce `f` over `[user-key value]` pairs in a range, without an intermediate
+   sequence. Honours `reduced`."
+  ([store f init] (reduce-range store f init {}))
+  ([^LMDBStore store f init spec]
+   (reduce (fn [acc kv] (f acc kv)) init (scan store spec))))
+
 (defn delete-store
   "Delete an LMDB store and all its data."
   [^String path]

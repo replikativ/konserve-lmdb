@@ -134,6 +134,56 @@ Any encoder works: boring, nippy, protobuf, or raw bytes you assembled yourself.
 
 **Important**: Direct API and Konserve API use different storage formats and are **not interoperable**. Data written with `lmdb/put` cannot be read with `k/get` and vice versa. Choose one API for each store.
 
+### Ordered Access (format v2)
+
+Keys are stored in **value order**, so range and prefix scans mean something.
+konserve's protocols have no range query, so this comes through konserve-lmdb's
+own surface.
+
+```clojure
+(s/scan store {:from "a" :to "m"})     ; lazy [key value] pairs, :to exclusive
+(s/scan store {:from "a" :to "m" :to-inclusive? true})
+(s/scan-keys store {:prefix ["user"]}) ; keys only -- reads no value pages
+(s/scan store {:limit 100})
+(s/reduce-range store (fn [acc [k v]] ...) init {:prefix ["user"]})
+```
+
+Prefix scans are **exact**: a scan for `["user"]` does not match `["users" 1]`,
+because the string terminator lands where `"users"` has its `s`.
+
+Two things worth knowing:
+
+- **A scan is not a consistent snapshot.** It runs as a series of short read
+  transactions, so writes landing between chunks are visible. This is
+  deliberate: LMDB reuses freed pages only once no older read transaction
+  remains, so a scan holding one long-lived transaction pins the freelist and
+  the database grows instead of being reclaimed. Tune with `:chunk-size`.
+- **These refuse on a v1 store** rather than return a plausible wrong set. v1
+  keys sort by (type, length, content), so `"z"` sorts after `"aa"` and
+  negative integers sort last.
+
+### Migrating a v1 store
+
+Stores created before format v2 keep working, with a warning at connect. To get
+ordered access, migrate:
+
+```clojure
+(require '[konserve-lmdb.migrate :as mig])
+
+(mig/migrate-store! "/path/old" "/path/new"
+                    :type-handlers my-buffer-handlers  ; to READ v1 custom types
+                    :registry      my-boring-registry  ; to WRITE them back
+                    :progress-fn   (fn [n] (println n "entries")))
+;; => {:entries 12345 :verified true}
+```
+
+This **copies to a new store** and leaves the source untouched — not caution,
+necessity. An in-place migration would mix old- and new-encoded keys in one
+database with no way to tell them apart (every v2 tag is also a valid v1 tag),
+so a crashed run would be unrecoverable.
+
+Swap and delete the source once you are satisfied.
+
 ### Configuration Options
 
 **Environment Flags** (combine with `bit-or`):

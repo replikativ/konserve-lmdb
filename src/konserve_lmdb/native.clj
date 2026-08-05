@@ -561,19 +561,6 @@
            ~data-val-sym (mem/alloc-instance MDB_val ~arena-sym)]
        ~@body)))
 
-(defn empty-db?
-  "Is the database empty? A cursor step to the first entry, so this is O(1)
-   rather than the O(n) `lmdb-keys` would cost to answer the same question."
-  [env]
-  (with-read-txn [txn env]
-    (with-cursor [cur txn]
-      (with-cursor-scope [ar kv dv]
-        (let [rc (mdb-cursor-get cur kv dv MDB_FIRST)]
-          (cond
-            (zero? rc)          false
-            (= rc MDB_NOTFOUND) true
-            :else               (do (check-rc rc "mdb_cursor_get") true)))))))
-
 (defn cursor-get!
   "Move `cursor` by `op`, returning true if positioned and false on MDB_NOTFOUND.
 
@@ -590,6 +577,75 @@
       (zero? rc)           true
       (= rc MDB_NOTFOUND)  false
       :else                (do (check-rc rc "mdb_cursor_get") false))))
+
+(defn ubcmp
+  "Unsigned byte comparison -- what LMDB's default comparator does."
+  ^long [^bytes a ^bytes b]
+  (let [n (min (alength a) (alength b))]
+    (loop [i 0]
+      (cond
+        (= i n) (Long/compare (alength a) (alength b))
+        (not= (bit-and (aget a i) 0xff) (bit-and (aget b i) 0xff))
+        (Long/compare (bit-and (aget a i) 0xff) (bit-and (aget b i) 0xff))
+        :else (recur (inc i))))))
+
+(defn scan-chunk
+  "Up to `limit` entries with `start` <= key < `end`, as [key-bytes value-bytes].
+
+   `start` nil means from the beginning; `end` nil means to the end. With
+   `values?` false the value is nil and never read, so a key-only scan touches
+   no value pages at all.
+
+   ONE SHORT READ TRANSACTION, opened and closed inside this call. That is the
+   point of chunking rather than exposing a cursor: LMDB reuses freed pages only
+   once no read transaction older than the freeing transaction remains, so a
+   scan that holds a single long-lived read txn PINS THE FREELIST and GC's freed
+   pages are never reused -- the map grows precisely when collection was
+   supposed to stop it. Callers stitch chunks together instead."
+  [env ^bytes start ^bytes end limit values?]
+  (with-read-txn [txn env]
+    (with-cursor [cur txn]
+      (with-cursor-scope [ar kv dv]
+        (loop [acc (transient [])
+               n 0
+               first? true]
+          (if (>= n (long limit))
+            (persistent! acc)
+            (let [op (if first? (if start MDB_SET_RANGE MDB_FIRST) MDB_NEXT)
+                  found (cursor-get! cur ar kv dv op (when (and first? start) start))]
+              (if-not found
+                (persistent! acc)
+                (let [kb (read-mdb-val kv)]
+                  (if (and end (>= (ubcmp kb end) 0))
+                    (persistent! acc)
+                    (recur (conj! acc [kb (when values? (read-mdb-val dv))])
+                           (inc n) false)))))))))))
+
+(defn key-successor
+  "The smallest key strictly greater than `k`.
+
+   Appending 0x00 works because every key greater than `k` either extends it --
+   the shortest such extension being k||0x00 -- or differs at some position with
+   a larger byte, which sorts above k||0x00 too. Used to resume a chunked scan
+   without re-reading the last entry."
+  ^bytes [^bytes k]
+  (let [n (alength k)
+        out (byte-array (inc n))]
+    (System/arraycopy k 0 out 0 n)
+    out))
+
+(defn empty-db?
+  "Is the database empty? A cursor step to the first entry, so this is O(1)
+   rather than the O(n) `lmdb-keys` would cost to answer the same question."
+  [env]
+  (with-read-txn [txn env]
+    (with-cursor [cur txn]
+      (with-cursor-scope [ar kv dv]
+        (let [rc (mdb-cursor-get cur kv dv MDB_FIRST)]
+          (cond
+            (zero? rc)          false
+            (= rc MDB_NOTFOUND) true
+            :else               (do (check-rc rc "mdb_cursor_get") true)))))))
 
 (defn get-in-txn
   "Get value within a transaction (read or write). Returns byte array or nil."
