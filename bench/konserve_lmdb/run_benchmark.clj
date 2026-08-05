@@ -11,6 +11,7 @@
      KONSERVE_LMDB_LIB=/path/to/liblmdb.so clojure -M:bench -m konserve-lmdb.run-benchmark"
   (:require [konserve-lmdb.native :as n]
             [konserve-lmdb.buffer :as buf]
+            [konserve-lmdb.keys :as kk]
             [konserve-lmdb.store :as store]
             [konserve.core :as k]
             [datalevin.binding.cpp]
@@ -64,10 +65,15 @@
     mean-us))
 
 ;;; Native LMDB benchmarks
+;;
+;; Keys use kk/store-key -- the encoding the store actually writes since format
+;; v2 -- so these stay representative of real key sizes and page density. They
+;; are encoded OUTSIDE the timed loop, as before, so this changes what is
+;; stored, not what is measured.
 
 (defn bench-native-put [path kvs]
   (let [env (n/open-env path :map-size (* 512 1024 1024))
-        kv-encoded (mapv (fn [[k v]] [(buf/encode k) (buf/encode v)]) kvs)]
+        kv-encoded (mapv (fn [[k v]] [(kk/store-key k) (buf/encode v)]) kvs)]
     (try
       (let [mean-us (bench-and-report "native put"
                       #(doseq [[kb vb] kv-encoded]
@@ -78,11 +84,11 @@
 
 (defn bench-native-get [path kvs]
   (let [env (n/open-env path :map-size (* 512 1024 1024))
-        keys-encoded (mapv (fn [[k _]] (buf/encode k)) kvs)]
+        keys-encoded (mapv (fn [[k _]] (kk/store-key k)) kvs)]
     (try
       ;; Populate first
       (doseq [[k v] kvs]
-        (n/lmdb-put env (buf/encode k) (buf/encode v)))
+        (n/lmdb-put env (kk/store-key k) (buf/encode v)))
       (let [mean-us (bench-and-report "native get"
                       #(doseq [kb keys-encoded]
                          (when-let [bs (n/lmdb-get env kb)]
@@ -93,7 +99,7 @@
 
 (defn bench-native-batch-put [path kvs]
   (let [env (n/open-env path :map-size (* 512 1024 1024))
-        kv-encoded (mapv (fn [[k v]] [(buf/encode k) (buf/encode v)]) kvs)]
+        kv-encoded (mapv (fn [[k v]] [(kk/store-key k) (buf/encode v)]) kvs)]
     (try
       (let [mean-us (bench-and-report "native batch"
                       #(n/lmdb-multi-put env kv-encoded))]

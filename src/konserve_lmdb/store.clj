@@ -347,7 +347,13 @@
                 (go-try-
                  (let [key-bytes-vec (mapv #(encode-key key-format %) keys)
                        results (n/lmdb-multi-del env key-bytes-vec)]
-                   ;; Map back to original keys
+                   ;; Maps back BY BYTE-ARRAY IDENTITY: `results` is keyed by the
+                   ;; very arrays passed in, and byte arrays have identity
+                   ;; equality, so this lookup only works while `encode-key`
+                   ;; returns a fresh array per call and those same arrays come
+                   ;; back. Both encoders do today. An encoder that cached or
+                   ;; copied would silently return false for every key here, so
+                   ;; index positionally rather than trusting the round trip.
                    (into {} (map-indexed (fn [i key]
                                            [key (clojure.core/get results (nth key-bytes-vec i) false)])
                                          keys))))))
@@ -657,48 +663,107 @@
                                    (n/key-successor (first (peek batch)))
                                    end values? chunk-size))))))
 
+(deftype Range [env start end values? chunk-size decode-entry]
+  ;; Seqable AND IReduceInit, rather than a `scan` function plus a parallel
+  ;; `reduce-range` function. Implementing the interfaces is what makes the
+  ;; whole of clojure.core work on a range -- reduce, transduce, into, first,
+  ;; take, filter, sequence -- instead of offering a hand-picked subset under
+  ;; new names. This mirrors boring's own cursors, which are Associative and
+  ;; Seqable for the same reason.
+  ;;
+  ;; A Range holds NO RESOURCES and needs no closing: each chunk is its own
+  ;; short read transaction. That falls out of the chunking that the freelist
+  ;; forced, and it is why this can be a plain value rather than something the
+  ;; caller has to release.
+  clojure.lang.Seqable
+  (seq [_]
+    (seq (map decode-entry (scan-entries env start end values? chunk-size))))
+
+  ;; The reduce path never builds the seq: it folds each chunk as it arrives, so
+  ;; a reduction over a million entries allocates one chunk at a time.
+  clojure.lang.IReduceInit
+  (reduce [_ f init]
+    (loop [s start acc init]
+      (let [batch (n/scan-chunk env s end chunk-size values?)]
+        (if (empty? batch)
+          acc
+          ;; Hand-rolled inner loop because clojure.core/reduce UNWRAPS a
+          ;; `reduced`, which would lose the stop signal between chunks and
+          ;; quietly keep scanning.
+          (let [[acc' done?]
+                (loop [items (seq batch) acc acc]
+                  (if-not items
+                    [acc false]
+                    (let [r (f acc (decode-entry (first items)))]
+                      (if (reduced? r)
+                        [@r true]
+                        (recur (next items) r)))))]
+            (cond
+              done?                        acc'
+              (< (count batch) chunk-size) acc'
+              :else (recur (n/key-successor (first (peek batch))) acc')))))))
+
+  ;; Counted because `count` on an otherwise collection-like thing throwing
+  ;; UnsupportedOperationException is a papercut on undamaged data -- the same
+  ;; one boring's Items hit by implementing Seqable without Counted.
+  ;;
+  ;; O(n) I/O, unlike the constant time Counted usually implies. Counting a
+  ;; database range means walking it; there is no stored total. It walks KEYS
+  ;; ONLY even on an entry range, so it never touches a value page.
+  clojure.lang.Counted
+  (count [_]
+    (loop [s start n 0]
+      (let [batch (n/scan-chunk env s end chunk-size false)
+            n' (+ n (count batch))]
+        (if (< (count batch) chunk-size)
+          n'
+          (recur (n/key-successor (first (peek batch))) n')))))
+
+  clojure.lang.Sequential
+
+  Object
+  (toString [_] (str "#konserve-lmdb/Range[" (if values? "entries" "keys") "]")))
+
+(defn- make-range [^LMDBStore store spec values? decode-entry what]
+  (assert-ordered! store what)
+  (let [[start end] (range-bounds spec)
+        ;; An unbounded scan stops BEFORE the format marker rather than
+        ;; filtering it out per entry. The marker is a lone 0xFF and every store
+        ;; key opens with the tuple tag 0x2A, so it sorts last in the keyspace
+        ;; and an exclusive end bound of 0xFF excludes it and nothing else.
+        end (or end format-marker-key)
+        r (->Range (:env store) start end values?
+                   (:chunk-size spec default-chunk-size) decode-entry)]
+    (if-let [n (:limit spec)] (take n r) r)))
+
 (defn scan
-  "Ordered `[user-key value]` pairs over a range. Lazy.
+  "Ordered `[user-key value]` pairs over a range.
 
    (scan store {:prefix [:user]})
    (scan store {:from \"a\" :to \"m\"})
-   (scan store {})                     ; the whole store, in key order
+   (scan store)                        ; the whole store, in key order
 
    :from is inclusive, :to exclusive; pass :to-inclusive? true to include every
-   entry for the :to key. `:limit` bounds the result."
+   entry for the :to key. :limit bounds the result.
+
+   Returns a Range: seqable and reducible, so `reduce`, `transduce`, `into`,
+   `first` and `take` all work on it directly."
   ([store] (scan store {}))
   ([^LMDBStore store spec]
-   (assert-ordered! store "scan")
-   (let [[start end] (range-bounds spec)
-         xs (->> (scan-entries (:env store) start end true
-                               (:chunk-size spec default-chunk-size))
-                 (remove (fn [[kb _]] (marker-key? kb)))
-                 (map (fn [[kb vb]]
-                        [(decode-key (:key-format store) kb)
-                         (:value (store-decode store vb))])))]
-     (if-let [n (:limit spec)] (take n xs) xs))))
+   (let [kf (:key-format store)]
+     (make-range store spec true
+                 (fn [[kb vb]] [(decode-key kf kb) (:value (store-decode store vb))])
+                 "scan"))))
 
 (defn scan-keys
-  "Ordered user keys over a range. Lazy.
+  "Ordered user keys over a range.
 
    Reads no value pages at all, so a prefix scan over a million entries touches
    only key bytes -- this is the operation the encoding pays for twice over."
   ([store] (scan-keys store {}))
   ([^LMDBStore store spec]
-   (assert-ordered! store "scan-keys")
-   (let [[start end] (range-bounds spec)
-         xs (->> (scan-entries (:env store) start end false
-                               (:chunk-size spec default-chunk-size))
-                 (remove (fn [[kb _]] (marker-key? kb)))
-                 (map (fn [[kb _]] (decode-key (:key-format store) kb))))]
-     (if-let [n (:limit spec)] (take n xs) xs))))
-
-(defn reduce-range
-  "Reduce `f` over `[user-key value]` pairs in a range, without an intermediate
-   sequence. Honours `reduced`."
-  ([store f init] (reduce-range store f init {}))
-  ([^LMDBStore store f init spec]
-   (reduce (fn [acc kv] (f acc kv)) init (scan store spec))))
+   (let [kf (:key-format store)]
+     (make-range store spec false (fn [[kb _]] (decode-key kf kb)) "scan-keys"))))
 
 (defn delete-store
   "Delete an LMDB store and all its data."

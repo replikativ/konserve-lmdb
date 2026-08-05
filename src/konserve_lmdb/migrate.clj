@@ -76,35 +76,51 @@
           ;; incomplete v2 store rather than an ambiguous one.
           (n/lmdb-put dst s/format-marker-key
                       (boring/encode {:format-version s/current-format-version}))
-          (let [total (atom 0)]
-            (doseq [batch (partition-all batch-size (n/lmdb-keys src))]
-              (let [pairs (reduce
-                           (fn [acc ^bytes kb]
-                             (if-let [vb (n/lmdb-get src kb)]
-                               (let [k (buf/decode kb)]
-                                 (conj acc [(kk/store-key k)
-                                            (convert-value vb type-handlers registry)]))
-                               acc))
-                           [] batch)]
-                (n/lmdb-multi-put dst pairs)
-                (swap! total + (count pairs))
-                (when progress-fn (progress-fn @total))))
-            ;; Verify: counts match, and every source key resolves in the target
-            ;; under its new encoding. Cheap next to the copy, and the failure it
-            ;; catches -- a key that re-encoded to something unfindable -- is
-            ;; otherwise silent.
-            (let [src-keys (n/lmdb-keys src)
-                  missing (remove (fn [^bytes kb]
-                                    (some? (n/lmdb-get dst (kk/store-key (buf/decode kb)))))
-                                  src-keys)]
-              (when (seq missing)
-                (throw (ex-info (str (count missing) " of " (count src-keys)
-                                     " keys are not readable in the migrated "
-                                     "store. The target is incomplete; delete it.")
-                                {:type :konserve-lmdb/migration-error
-                                 :missing (count missing)})))
-              (log/info (str "konserve-lmdb: migrated " @total " entries from "
-                             from-path " to " to-path))
-              {:entries @total :verified true}))
+          ;; STREAMED, one chunk at a time. `lmdb-keys` would materialise every
+          ;; key in the store into a single vector -- and again for the
+          ;; verification pass -- while also allocating from the env's arena,
+          ;; which is never freed. A migration is exactly the operation you run
+          ;; against your biggest store, so it must be bounded in memory by the
+          ;; chunk, not by the store.
+          (let [total
+                (loop [start nil total 0]
+                  (let [batch (n/scan-chunk src start nil batch-size true)]
+                    (if (empty? batch)
+                      total
+                      (let [pairs (mapv (fn [[^bytes kb ^bytes vb]]
+                                          [(kk/store-key (buf/decode kb))
+                                           (convert-value vb type-handlers registry)])
+                                        batch)
+                            total' (+ total (count pairs))]
+                        (n/lmdb-multi-put dst pairs)
+                        (when progress-fn (progress-fn total'))
+                        (if (< (count batch) batch-size)
+                          total'
+                          (recur (n/key-successor (first (peek batch))) total'))))))
+                ;; Verify every source key resolves in the target under its new
+                ;; encoding -- also streamed, keys only. Cheap next to the copy,
+                ;; and the failure it catches (a key that re-encoded to something
+                ;; unfindable) is otherwise silent.
+                missing
+                (loop [start nil missing 0]
+                  (let [batch (n/scan-chunk src start nil batch-size false)]
+                    (if (empty? batch)
+                      missing
+                      (let [gone (reduce (fn [acc [^bytes kb _]]
+                                           (if (n/lmdb-get dst (kk/store-key (buf/decode kb)))
+                                             acc (inc acc)))
+                                         missing batch)]
+                        (if (< (count batch) batch-size)
+                          gone
+                          (recur (n/key-successor (first (peek batch))) gone))))))]
+            (when (pos? missing)
+              (throw (ex-info (str missing " of " total " keys are not readable "
+                                   "in the migrated store. The target is "
+                                   "incomplete; delete it.")
+                              {:type :konserve-lmdb/migration-error
+                               :missing missing :entries total})))
+            (log/info (str "konserve-lmdb: migrated " total " entries from "
+                           from-path " to " to-path))
+            {:entries total :verified true})
           (finally (n/close-env dst))))
       (finally (n/close-env src)))))

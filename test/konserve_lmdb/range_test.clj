@@ -99,10 +99,28 @@
 
 ;;; reduce-range
 
-(deftest reduce-range-honours-reduced
-  (with-store [store (zipmap ["a" "b" "c" "d"] [1 2 3 4])]
-    (is (= 3 (s/reduce-range store (fn [acc [_ v]] (+ acc v)) 0 {:to "c"})))
-    (is (= :stop (s/reduce-range store (fn [_ _] (reduced :stop)) 0 {})))))
+(deftest range-is-reducible-and-seqable
+  (testing "clojure.core works on a Range directly -- that is the point of
+            implementing the interfaces instead of exporting reduce-range"
+    (with-store [store (zipmap ["a" "b" "c" "d"] [1 2 3 4])]
+      (is (= 3 (reduce (fn [acc [_ v]] (+ acc v)) 0 (s/scan store {:to "c"}))))
+      (is (= 10 (transduce (map second) + 0 (s/scan store))))
+      (is (= ["a" "b" "c" "d"] (into [] (s/scan-keys store))))
+      (is (= "a" (first (s/scan-keys store))))
+      (is (= 4 (count (s/scan-keys store))))
+      (is (= ["a" "b"] (vec (take 2 (s/scan-keys store)))))
+      (is (= ["b" "d"] (vec (filter #{"b" "d"} (s/scan-keys store))))))))
+
+(deftest reduce-stops-at-reduced-across-chunks
+  (testing "clojure.core/reduce UNWRAPS a reduced, so a chunked reduction that
+            delegates naively loses the stop signal and keeps scanning"
+    (with-store [store (zipmap (map #(format "k%04d" %) (range 200)) (repeat 1))]
+      (let [seen (atom 0)]
+        (is (= :stop (reduce (fn [_ _]
+                               (if (< (swap! seen inc) 5) :go (reduced :stop)))
+                             :init
+                             (s/scan-keys store {:chunk-size 2}))))
+        (is (= 5 @seen) "must stop at the 5th entry, not finish the store")))))
 
 ;;; the marker never surfaces
 
