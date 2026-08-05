@@ -350,17 +350,44 @@
 (defmacro with-read-txn
   "Execute body with a read transaction. Zero-copy segments are valid within body.
 
+   The env read lock spans the WHOLE transaction -- begin through abort -- not
+   just the body. Holding it only for part of the transaction is worse than not
+   holding it at all: the in-flight count drops back to zero while the read txn
+   is still open, so `close-env` sees zero, munmaps, and both `mdb_txn_begin`
+   and `mdb_txn_abort` then dereference a freed MDB_env. That is a SIGSEGV, not
+   an exception. (This macro previously did not take the lock, and a nested
+   `with-env-op` inside `with-cursor` created exactly that hole.)
+
    Usage:
      (with-read-txn [txn env]
        (when-let [[size seg] (get-segment txn key-bytes)]
          (let [buf (segment->byte-buffer seg size)]
            (decode-from-buffer buf))))"
   [[txn-sym env] & body]
-  `(let [~txn-sym (begin-read-txn ~env)]
-     (try
-       ~@body
-       (finally
-         (end-read-txn ~txn-sym)))))
+  `(with-env-op ~env
+     (let [~txn-sym (begin-read-txn ~env)]
+       (try
+         ~@body
+         (finally
+           (end-read-txn ~txn-sym))))))
+
+(defmacro with-pooled-vals
+  "Bind each symbol in `syms` to a pooled MDB_val, returning them all to the
+   pool on the way out, exception or not.
+
+   Returning on the happy path only is a real leak rather than a missed
+   recycle: the pool draws from the env's SHARED arena, which is never freed, so
+   an object not returned is permanently allocated and the next call grows the
+   arena again. `put-in-txn` failing on MDB_MAP_FULL is a steady state until the
+   map size is raised, which made that a tight leak loop."
+  [env syms & body]
+  (let [e (gensym "env")]
+    `(let [~e ~env
+           ~@(mapcat (fn [sym] [sym `(get-pooled-mdb-val ~e)]) syms)]
+       (try
+         ~@body
+         (finally
+           ~@(map (fn [sym] `(return-pooled-mdb-val ~e ~sym)) syms))))))
 
 (defn get-segment
   "Get value as MemorySegment within a read transaction. Zero-copy.
@@ -461,8 +488,9 @@
 
 (defn env-sync
   "Force sync environment to disk."
-  [{:keys [env-ptr]}]
-  (check-rc (mdb-env-sync env-ptr 1) "mdb_env_sync"))
+  [{:keys [env-ptr] :as env}]
+  (with-env-op env
+    (check-rc (mdb-env-sync env-ptr 1) "mdb_env_sync")))
 
 ;;; Write Transaction for Atomic Read-Modify-Write
 
@@ -534,10 +562,10 @@
 (defmacro with-cursor
   "Execute body with a cursor open on `txn`, closing it on the way out.
 
-   Mirrors `with-write-txn`, NOT `with-read-txn`: the env read lock is held for
-   the cursor's whole life so close cannot munmap underneath it. (`with-read-txn`
-   omits this; do not copy it here.) `with-env-op` counts with an AtomicLong, so
-   nesting this inside `with-write-txn` is fine.
+   Takes no env lock of its own: both `with-read-txn` and `with-write-txn`
+   already hold it for the whole enclosing transaction, which is where it
+   belongs. Taking it here instead was a bug -- the count fell back to zero
+   while the read transaction was still open.
 
    The cursor is closed BEFORE the enclosing transaction ends, which is required
    for read txns and harmless for write txns.
@@ -547,12 +575,10 @@
        (with-cursor [cur txn]
          (cursor-seek cur key-bytes)))"
   [[cursor-sym txn] & body]
-  `(let [txn# ~txn]
-     (with-env-op (:env txn#)
-       (let [~cursor-sym (open-cursor txn#)]
-         (try
-           ~@body
-           (finally (mdb-cursor-close ~cursor-sym)))))))
+  `(let [~cursor-sym (open-cursor ~txn)]
+     (try
+       ~@body
+       (finally (mdb-cursor-close ~cursor-sym)))))
 
 (defmacro with-cursor-scope
   "Bind `arena` to a confined Arena and `key-val`/`data-val` to MDB_vals in it.
@@ -729,19 +755,18 @@
   (let [{:keys [dbi]} env]
     ;; Use confined arena for data - freed when scope exits
     (with-open [scratch (Arena/ofConfined)]
-      (let [key-val (get-pooled-mdb-val env)
-            _ (fill-mdb-val scratch key-val key-bytes)
-            data-val (get-pooled-mdb-val env)
-            rc (mdb-get txn-ptr dbi key-val data-val)
-            result (cond
-                     (zero? rc)
-                     (when-let [[size seg] (read-mdb-val-segment data-val)]
-                       (decode-fn (segment->byte-buffer seg size)))
-                     (= rc MDB_NOTFOUND) nil
-                     :else (check-rc rc "mdb_get"))]
-        (return-pooled-mdb-val env key-val)
-        (return-pooled-mdb-val env data-val)
-        result))))
+      (with-pooled-vals env [key-val data-val]
+        (fill-mdb-val scratch key-val key-bytes)
+        (let [rc (mdb-get txn-ptr dbi key-val data-val)]
+          (cond
+            (zero? rc)
+            ;; decode-fn is caller-supplied and DOES throw in practice -- a
+            ;; Direct-API blob has no konserve wrapper -- so this must not be
+            ;; on a happy-path return.
+            (when-let [[size seg] (read-mdb-val-segment data-val)]
+              (decode-fn (segment->byte-buffer seg size)))
+            (= rc MDB_NOTFOUND) nil
+            :else (check-rc rc "mdb_get")))))))
 
 (defn put-in-txn
   "Put a key-value pair within a write transaction."
@@ -749,13 +774,10 @@
   (let [{:keys [dbi]} env]
     ;; Use confined arena for data - freed when scope exits
     (with-open [scratch (Arena/ofConfined)]
-      (let [key-val (get-pooled-mdb-val env)
-            _ (fill-mdb-val scratch key-val key-bytes)
-            data-val (get-pooled-mdb-val env)
-            _ (fill-mdb-val scratch data-val val-bytes)]
-        (check-rc (mdb-put txn-ptr dbi key-val data-val 0) "mdb_put")
-        (return-pooled-mdb-val env key-val)
-        (return-pooled-mdb-val env data-val)))))
+      (with-pooled-vals env [key-val data-val]
+        (fill-mdb-val scratch key-val key-bytes)
+        (fill-mdb-val scratch data-val val-bytes)
+        (check-rc (mdb-put txn-ptr dbi key-val data-val 0) "mdb_put")))))
 
 (defn del-in-txn
   "Delete a key within a write transaction. Returns true if key existed."
@@ -881,9 +903,14 @@
   "Return all keys in the database as a vector of byte arrays."
   [{:keys [env-ptr dbi arena] :as env}]
   (with-env-op env
-    ;; lmdb-keys uses direct arena allocation (not pooled) because the MDB_vals
-    ;; are reused across the cursor loop and need stable memory for the iteration.
-    (let [txn-ptr-holder (mem/alloc-instance ::mem/pointer arena)]
+    ;; A CONFINED arena, not the env's shared one: the shared arena is never
+    ;; freed, so allocating from it here permanently grew the process on every
+    ;; call -- and this is konserve's GC enumeration path. The MDB_vals still
+    ;; need stable memory across the cursor loop, which a confined arena scoped
+    ;; to the whole loop provides.
+    (with-open [^Arena scratch (Arena/ofConfined)]
+     (let [arena scratch
+           txn-ptr-holder (mem/alloc-instance ::mem/pointer arena)]
       (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY txn-ptr-holder) "mdb_txn_begin")
       (let [txn-ptr (mem/read-address txn-ptr-holder 0)]
         (try
@@ -902,7 +929,7 @@
                 (finally
                   (mdb-cursor-close cursor-ptr)))))
           (finally
-            (mdb-txn-abort txn-ptr)))))))
+            (mdb-txn-abort txn-ptr))))))))
 
 (defn lmdb-multi-get
   "Get multiple values by keys. Returns map of key-bytes -> val-bytes.

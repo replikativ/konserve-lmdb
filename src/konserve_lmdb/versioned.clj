@@ -86,23 +86,41 @@
 
 (defn- now-ms ^long [] (System/currentTimeMillis))
 
-(defn ^:no-doc -pin!
-  "Implementation detail of `with-pin`; a macro cannot expand to a private var.
+(defn ^:no-doc -reserve-pin!
+  "Register an UNRESOLVED pin and return its id.
 
-   Do not call directly -- use `with-pin`. A pin released by hand is a pin that
-   eventually is not, and a leaked one stalls collection permanently."
-  ^Pin [registry ^long current-seq]
+   Reserved before its sequence is known, which closes a TOCTOU that silently
+   collected what a pin was about to protect:
+
+     T1  seq := current-sequence           ; 100
+     T2  gc! reads an EMPTY registry, watermark = 101
+     T1  register(100)                     ; too late
+     T2  sweep deletes everything below 101 -- T1's as-of now answers from
+         collected state, with no error
+
+   While any pin is unresolved the watermark is 0, so GC collects nothing. That
+   is the conservative direction: a concurrent GC does less work rather than
+   deleting something a pin is in the middle of claiming."
+  [registry]
   (let [max-age (:max-age @registry)
-        expires (when max-age (+ (now-ms) (long max-age)))
-        id (:next (swap! registry
-                         (fn [{:keys [next live] :as r}]
-                           (assoc r
-                                  :next (inc next)
-                                  :live (assoc live next {:seq current-seq
-                                                          :expires-at expires})))))]
-    (->Pin registry (dec id) current-seq expires)))
+        expires (when max-age (+ (now-ms) (long max-age)))]
+    (-> (swap! registry
+               (fn [{:keys [next live] :as r}]
+                 (assoc r
+                        :next (inc next)
+                        :live (assoc live next {:seq nil :expires-at expires}))))
+        :next dec)))
 
-(defn ^:no-doc -unpin! [registry id]
+(defn ^:no-doc -resolve-pin!
+  "Attach the now-known sequence to a reserved pin."
+  ^Pin [registry id ^long current-seq]
+  (let [expires (get-in (swap! registry assoc-in [:live id :seq] current-seq)
+                        [:live id :expires-at])]
+    (->Pin registry id current-seq expires)))
+
+(defn ^:no-doc -unpin!
+
+  [registry id]
   (swap! registry update :live dissoc id)
   nil)
 
@@ -139,10 +157,15 @@
    Expired pins are skipped, which is what stops one leaked pin from freezing
    collection permanently."
   ^long [registry ^long current-seq]
-  (let [live (->> (vals (:live @registry))
-                  (remove #(when-let [e (:expires-at %)] (> (now-ms) (long e))))
-                  (map :seq))]
-    (if (empty? live) current-seq (min current-seq (apply min live)))))
+  (let [unexpired (->> (vals (:live @registry))
+                       (remove #(when-let [e (:expires-at %)]
+                                  (> (now-ms) (long e)))))]
+    (cond
+      ;; A pin reserved but not yet resolved: its sequence is unknown, so the
+      ;; only safe watermark is one that collects nothing.
+      (some #(nil? (:seq %)) unexpired) 0
+      (empty? unexpired) current-seq
+      :else (min current-seq (apply min (map :seq unexpired))))))
 
 (defmacro with-pin
   "Hold a pin for the body, binding `sym` to a `Pin`.
@@ -157,8 +180,13 @@
    to the OS."
   [[sym registry current-seq] & body]
   `(let [reg# ~registry
-         ~sym (-pin! reg# ~current-seq)]
-     (try ~@body (finally (-unpin! reg# (:id ~sym))))))
+         id# (-reserve-pin! reg#)]
+     (try
+       ;; The sequence is obtained AFTER the reservation, so there is no window
+       ;; in which GC can see an empty registry and collect underneath.
+       (let [~sym (-resolve-pin! reg# id# ~current-seq)]
+         ~@body)
+       (finally (-unpin! reg# id#)))))
 
 ;;; Reads
 

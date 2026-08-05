@@ -634,15 +634,24 @@
   (let [dir (File. ^String path)]
     (when-not (.exists dir)
       (.mkdirs dir))
-    (let [env (n/open-env path :map-size map-size :flags flags)
-          ;; Legacy buffer-format handlers. Kept because blobs written before
-          ;; this store spoke boring are still on disk and still decode.
-          handlers (or type-handlers (buf/create-handler-registry [] {}))
-      ;; locks is always nil - we use LMDB transactions for atomicity
-      ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
-          {:keys [key-format versioned?]} (detect-format! env path format versioned?)]
-      (->LMDBStore env path nil (atom {}) handlers registry index key-format
-                   versioned?))))
+    (let [env (n/open-env path :map-size map-size :flags flags)]
+      ;; detect-format! throws on four config errors, and the env is already
+      ;; open by then. Leaking it holds LMDB's lock file, a reader-table slot
+      ;; and the whole shared arena for the life of the process -- and a caller
+      ;; catching the config error has no handle to close.
+      (try
+        (let [;; Legacy buffer-format handlers. Kept because blobs written
+              ;; before this store spoke boring are still on disk and still
+              ;; decode.
+              handlers (or type-handlers (buf/create-handler-registry [] {}))
+              {:keys [key-format versioned?]} (detect-format! env path format versioned?)]
+          ;; locks is always nil - we use LMDB transactions for atomicity
+          ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
+          (->LMDBStore env path nil (atom {}) handlers registry index key-format
+                       versioned?))
+        (catch Throwable t
+          (n/close-env env)
+          (throw t))))))
 
 (defn release-store
   "Release/close the LMDB store."

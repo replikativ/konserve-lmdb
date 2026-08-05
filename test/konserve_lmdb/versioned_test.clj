@@ -5,7 +5,8 @@
             [konserve-lmdb.store :as s]
             [konserve-lmdb.native :as n]
             [konserve-lmdb.keys :as kk]
-            [konserve-lmdb.versioned :as v])
+            [konserve-lmdb.versioned :as v]
+            [boring.core])
   (:import [java.io File]
            [java.util UUID]))
 
@@ -492,3 +493,71 @@
       (let [xs (repeatedly 5 #(s/current-sequence store))]
         (is (apply distinct? xs))
         (is (= xs (sort xs)))))))
+
+;;; Memory-safety and concurrency regressions
+
+(deftest unresolved-pin-blocks-collection
+  (testing "the pin TOCTOU: gc! could read an empty registry between a caller
+            obtaining a sequence and registering it, and collect exactly what
+            the pin was about to protect -- silently"
+    (let [reg (v/pin-registry)
+          id (v/-reserve-pin! reg)]
+      (is (zero? (v/watermark reg 100))
+          "while any pin is unresolved the watermark collects NOTHING")
+      (v/-resolve-pin! reg id 40)
+      (is (= 40 (v/watermark reg 100)))
+      (v/-unpin! reg id)
+      (is (= 100 (v/watermark reg 100))))))
+
+(deftest gc-collects-nothing-while-a-pin-is-being-taken
+  (with-vstore [store]
+    (dotimes [i 5] (k/assoc store :a i {:sync? true}))
+    (let [reg (v/pin-registry)
+          id (v/-reserve-pin! reg)]
+      (try
+        (is (zero? (:collected (s/gc! store reg)))
+            "a concurrent GC must do less work, not delete under a pin in flight")
+        (is (= 5 (count (s/history store :a))))
+        (finally (v/-unpin! reg id))))))
+
+(deftest connect-store-does-not-leak-the-env-on-config-error
+  (testing "detect-format! throws after open-env succeeded; leaking the env
+            holds LMDB's lock file and reader slot with no handle to close"
+    (let [path (tmp-path)]
+      (try
+        (.mkdirs (File. ^String path))
+        (let [env (n/open-env path {})]
+          (try (n/lmdb-put env s/format-marker-key
+                           (boring.core/encode {:format-version 99}))
+               (finally (n/close-env env))))
+        (dotimes [_ 20]
+          (is (thrown? clojure.lang.ExceptionInfo (s/connect-store path))))
+        (testing "and the path is still openable afterwards, so nothing is wedged"
+          (is (thrown? clojure.lang.ExceptionInfo (s/connect-store path))))
+        (finally (delete-dir (File. path)))))))
+
+(deftest concurrent-reads-during-release-do-not-crash
+  (testing "with-read-txn must hold the env lock for the WHOLE transaction; a
+            lock taken only around part of it lets close-env munmap underneath
+            an open read txn, which is a SIGSEGV rather than an exception"
+    (dotimes [_ 3]
+      (let [path (tmp-path)
+            store (s/connect-store path)]
+        (try
+          (doseq [i (range 200)] (k/assoc store i i {:sync? true}))
+          (let [stop (atom false)
+                readers (doall (for [_ (range 4)]
+                                 (future
+                                   (loop [n 0]
+                                     (if @stop
+                                       n
+                                       (do (try (doall (s/scan-keys store))
+                                                (catch Throwable _ nil))
+                                           (recur (inc n))))))))]
+            (Thread/sleep 40)
+            (s/release-store store)
+            (reset! stop true)
+            (is (every? #(number? (deref % 5000 :timeout)) readers)
+                "readers must terminate -- a crash takes down the JVM, a closed
+                 env raises an ordinary exception"))
+          (finally (delete-dir (File. path))))))))
