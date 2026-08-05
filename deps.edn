@@ -2,6 +2,10 @@
 
  :deps {org.clojure/clojure {:mvn/version "1.12.0"}
         org.replikativ/konserve {:mvn/version "0.9.369"}
+        ;; PINNED AHEAD of what konserve pulls in: 0.1.14 is the release where
+        ;; `decode` accepts a ByteSource, which is what lets this store read
+        ;; LMDB's mapping without copying. konserve 0.9.369 still pins 0.1.13.
+        org.replikativ/boring {:mvn/version "0.1.14"}
         org.suskalo/coffi {:mvn/version "1.0.615"}}
 
  :aliases
