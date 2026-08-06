@@ -5,7 +5,7 @@
         ;; PINNED AHEAD of what konserve pulls in: 0.1.14 is the release where
         ;; `decode` accepts a ByteSource, which is what lets this store read
         ;; LMDB's mapping without copying. konserve 0.9.369 still pins 0.1.13.
-        org.replikativ/boring {:mvn/version "0.1.14"}
+        org.replikativ/boring {:mvn/version "0.1.15"}
         org.suskalo/coffi {:mvn/version "1.0.615"}}
 
  :aliases
