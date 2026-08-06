@@ -990,7 +990,9 @@
     (str "#konserve-lmdb/Range[" (if (:values? opts) "entries" "keys")
          (when (:reverse? opts) " reverse") "]")))
 
-(defn- make-range [^LMDBStore store spec values? decode-entry what]
+(defn- make-range
+  ([store spec values? decode-entry what] (make-range store spec values? decode-entry what nil))
+  ([^LMDBStore store spec values? decode-entry what row-fn]
   (assert-ordered! store what)
   (validate-spec! spec)
   (let [[start end] (range-bounds spec)
@@ -1003,8 +1005,22 @@
         key-pred (when-let [kp (:key-pred spec)]
                    (fn [kb] (kp (decode-key kf kb))))
         versioned? (boolean (:versioned? store))
+        ;; A VERSIONED RANGE KEEPS THE COPYING PATH. `dedupe-versions` groups
+        ;; raw rows by key and inspects them for tombstones after the chunk has
+        ;; been read, which a row-fn -- running inside the transaction, before
+        ;; dedupe can see the group -- cannot serve. The zero-copy win is on
+        ;; large blobs; buying it here would mean moving dedupe into the
+        ;; transaction for no measured gain.
+        rf (when-not versioned? row-fn)
+        ;; When the row-fn is declined, the SAME function still has to run --
+        ;; just later, against the copied bytes. Without this a versioned
+        ;; `project` would hand back raw blobs where every other store returns
+        ;; projected values.
+        decode-entry (if (and row-fn (nil? rf))
+                       (fn [[kb vb]] (decode-entry [kb (row-fn kb vb)]))
+                       decode-entry)
         r (->Range (:env store)
-                   {:start start :end end
+                   (cond-> {:start start :end end
                     ;; Versioned key-only scans must still read values: a
                     ;; tombstone IS a zero-length value, and there is no way to
                     ;; tell "deleted" from "not requested" without looking.
@@ -1013,8 +1029,9 @@
                     :reverse? (boolean (:reverse? spec))
                     :key-pred key-pred
                     :chunk-size (:chunk-size spec default-chunk-size)}
+                     rf (assoc :row-fn rf))
                    decode-entry)]
-    (if-let [n (:limit spec)] (take n r) r)))
+    (if-let [n (:limit spec)] (take n r) r))))
 
 (defn scan
   "Ordered `[user-key value]` pairs over a range.
@@ -1122,39 +1139,48 @@
          ;; not about our envelope.
          full (into [:value] path)]
      (make-range store spec true
-                 (fn [[kb vb]]
-                   [(decode-key kf kb)
-                    (let [cur (try
-                                (reduce (fn [c k]
-                                          ;; `nth` for an integer step, not `get`.
-                                          ;; boring's Cursor answers `get` with an
-                                          ;; integer index as nil on a plain array
-                                          ;; -- a present element reported absent --
-                                          ;; so a path through a vector silently
-                                          ;; produced the not-found value.
-                                          (when c
-                                            (if (integer? k)
-                                              (nth c (long k) nil)
-                                              (clojure.core/get c k))))
-                                        (nav/source ^bytes vb ctx)
-                                        full)
-                                (catch Exception e
-                                  ;; Almost always a blob written before the
-                                  ;; store became navigable. Stores mix freely
-                                  ;; on read, so this is a per-key condition
-                                  ;; rather than a store-level one.
-                                  (throw (ex-info
-                                          (str "Cannot navigate the value at key "
-                                               (pr-str (decode-key kf kb))
-                                               ". It was most likely written "
-                                               "before this store was navigable; "
-                                               "stringref blobs cannot be "
-                                               "navigated. Rewrite the key, or "
-                                               "use scan, which decodes.")
-                                          {:type :konserve-lmdb/unnavigable-value
-                                           :key (decode-key kf kb)} e))))]
-                      (if cur (nav/value cur) not-found))])
-                 "project"))))
+                 (fn [[kb v]] [(decode-key kf kb) v])
+                 "project"
+                 ;; RUN INSIDE THE TRANSACTION, against a ByteSource over the
+                 ;; mapping rather than a copy of it. `nav/source` takes either,
+                 ;; so this same function serves both paths -- the row-fn one
+                 ;; here and the copying one a versioned store falls back to.
+                 ;;
+                 ;; It realises before returning, which is the contract
+                 ;; `n/scan-chunk` states for a row-fn: the source is bound to
+                 ;; the scan's arena and reading it afterwards raises
+                 ;; IllegalStateException.
+                 (fn [kb src]
+                   (let [cur (try
+                               (reduce (fn [c k]
+                                         ;; `nth` for an integer step, not `get`.
+                                         ;; boring's Cursor answers `get` with an
+                                         ;; integer index as nil on a plain array
+                                         ;; -- a present element reported absent --
+                                         ;; so a path through a vector silently
+                                         ;; produced the not-found value.
+                                         (when c
+                                           (if (integer? k)
+                                             (nth c (long k) nil)
+                                             (clojure.core/get c k))))
+                                       (nav/source src ctx)
+                                       full)
+                               (catch Exception e
+                                 ;; Almost always a blob written before the
+                                 ;; store became navigable. Stores mix freely
+                                 ;; on read, so this is a per-key condition
+                                 ;; rather than a store-level one.
+                                 (throw (ex-info
+                                         (str "Cannot navigate the value at key "
+                                              (pr-str (decode-key kf kb))
+                                              ". It was most likely written "
+                                              "before this store was navigable; "
+                                              "stringref blobs cannot be "
+                                              "navigated. Rewrite the key, or "
+                                              "use scan, which decodes.")
+                                         {:type :konserve-lmdb/unnavigable-value
+                                          :key (decode-key kf kb)} e))))]
+                     (if cur (nav/value cur) not-found)))))))
 
 (defn current-sequence
   "Allocate and return the store's current sequence.

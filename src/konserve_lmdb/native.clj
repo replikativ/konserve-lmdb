@@ -670,6 +670,17 @@
         (Long/compare (bit-and (aget a i) 0xff) (bit-and (aget b i) 0xff))
         :else (recur (inc i))))))
 
+(defn- val-source
+  "The value at the cursor as a boring ByteSource over LMDB's mapped bytes.
+
+   BOUND TO `arena`, which is the whole safety argument: `read-mdb-val-segment`
+   without one yields a GLOBAL-SCOPE segment, so a read after the transaction
+   ends is a SIGSEGV or silent garbage. Bound, the same mistake is an
+   IllegalStateException at the point of misuse."
+  [dv arena]
+  (when-let [[_ ^MemorySegment seg] (read-mdb-val-segment dv arena)]
+    (org.replikativ.boring.ffm.SegmentSource. seg)))
+
 (defn scan-chunk
   "Up to `:limit` entries in `[start, end)` as `[key-bytes value-bytes]`.
 
@@ -680,6 +691,31 @@
      :reverse?    -- walk descending, from :end back toward :start
      :key-pred    -- predicate on raw key bytes; a rejected key never has its
                      value copied or decoded
+     :row-fn      -- `(fn [key-bytes value-source])` run PER ROW INSIDE the
+                     transaction, REPLACING THE VALUE with its result. The pair
+                     shape is kept -- `[key-bytes mapped]` -- because chunking
+                     resumes from the last raw key and version dedupe groups by
+                     it, so neither can be given up. `value-source` is a boring
+                     ByteSource over LMDB's mapped bytes, so the value is never
+                     copied wholesale; only the bytes actually read are staged,
+                     into the Reader's reusable scratch buffer.
+
+   `:row-fn` EXISTS BECAUSE THE COPY CANNOT SIMPLY BE DROPPED. Without it this
+   returns pairs that outlive the transaction, so the value has to be copied out
+   -- 24 us of the 26 us it costs to project one field from a 245 KB blob, and
+   the reason the advantage over Postgres stops growing with document size. A
+   row-fn does its work while the mapping is still valid, so only finished
+   values escape.
+
+   THE SOURCE IS BOUND TO THIS SCAN'S ARENA. A row-fn that retains it and reads
+   afterwards raises IllegalStateException at the point of misuse, rather than
+   reading freed pages -- which is what an unbound segment would do, silently.
+   So: realise what you need inside the row-fn; do not return anything lazy over
+   it. `konserve-lmdb.store/project` and `scan` both realise, which is what
+   makes them eligible.
+
+   A row-fn also runs EAGERLY, per chunk, so an exception surfaces when the
+   chunk is fetched rather than when a lazy seq is later consumed.
 
    ONE SHORT READ TRANSACTION, opened and closed inside this call. That is the
    point of chunking rather than exposing a cursor: LMDB reuses freed pages only
@@ -692,7 +728,7 @@
    back. MDB_SET_RANGE lands on the first key >= end, so one MDB_PREV gives the
    last key < end; when `end` is past every key SET_RANGE reports NOTFOUND and
    MDB_LAST is the entry point instead."
-  [env {:keys [^bytes start ^bytes end limit values? reverse? key-pred]}]
+  [env {:keys [^bytes start ^bytes end limit values? reverse? key-pred row-fn]}]
   (let [limit (long limit)]
     (with-read-txn [txn env]
       (with-cursor [cur txn]
@@ -731,7 +767,11 @@
                       (and key-pred (not (key-pred kb)))
                       (recur acc n false)
                       :else
-                      (recur (conj! acc [kb (when values? (read-mdb-val dv))])
+                      (recur (conj! acc
+                                    [kb (when values?
+                                          (if row-fn
+                                            (row-fn kb (val-source dv ar))
+                                            (read-mdb-val dv)))])
                              (inc n) false))))))))))))
 
 (defn key-successor
