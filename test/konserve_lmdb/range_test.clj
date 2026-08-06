@@ -372,7 +372,8 @@
   (testing "stringref blobs cannot be navigated at all. Silently falling back
             to decoding would make the entire point of the call vanish into a
             performance mystery, so it refuses."
-    (let [path (tmp-path) store (s/connect-store path)]   ; default = stringref
+    ;; Navigable is the DEFAULT now, so a non-navigable store must ask.
+    (let [path (tmp-path) store (s/connect-store path :navigable? false)]
       (try
         (k/assoc store ["u" 1] {:id 1} {:sync? true})
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"navigable"
@@ -393,7 +394,7 @@
             index -- the +17% is stringref, the index frame is +1% on top"
     (let [p1 (tmp-path) p2 (tmp-path) p3 (tmp-path)]
       (try
-        (let [plain (s/connect-store p1)
+        (let [plain (s/connect-store p1 :navigable? false)
               nav   (s/connect-store p2 :navigable? true)
               idx   (s/connect-store p3 :index 16)]
           (try

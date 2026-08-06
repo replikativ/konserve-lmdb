@@ -245,3 +245,59 @@
         (testing "and the normal decode path is unaffected"
           (is (= {:v 1} (k/get store :a nil {:sync? true}))))
         (finally (s/release-store store) (delete-dir (File. path)))))))
+
+;;; Navigability defaults
+
+(deftest new-stores-are-navigable-by-default
+  (testing "projection is what this store is fastest at, and stringref makes it
+            impossible. Pay the space by default; let a size-critical
+            deployment opt out."
+    (let [path (tmp-path)]
+      (try
+        (let [store (s/connect-store path)]
+          (try (is (true? (:navigable? store)))
+               (finally (s/release-store store))))
+        (testing "and it is recorded, so reopening does not depend on the default"
+          (let [store (s/connect-store path)]
+            (try (is (true? (:navigable? store)))
+                 (finally (s/release-store store)))))
+        (finally (delete-dir (File. path)))))))
+
+(deftest an-existing-store-keeps-its-encoding-when-the-default-flips
+  (testing "a store created non-navigable must not silently start writing a
+            different encoding because the library default changed"
+    (let [path (tmp-path)]
+      (try
+        (let [store (s/connect-store path :navigable? false)]
+          (try (is (false? (:navigable? store)))
+               (k/assoc store :a 1 {:sync? true})
+               (finally (s/release-store store))))
+        (let [store (s/connect-store path)]      ; no option: take the marker
+          (try (is (false? (:navigable? store))
+                   "the marker wins over the library default")
+               (finally (s/release-store store))))
+        (testing "but it can be opted in explicitly, unlike :versioned?"
+          (let [store (s/connect-store path :navigable? true)]
+            (try (is (true? (:navigable? store)))
+                 (finally (s/release-store store)))))
+        (finally (delete-dir (File. path)))))))
+
+(deftest project-names-a-blob-written-before-the-switch
+  (testing "the encodings interoperate on read, so a store can hold both --
+            which makes this a per-key condition, not a store-level one"
+    (let [path (tmp-path)]
+      (try
+        (let [store (s/connect-store path :navigable? false)]
+          (try (k/assoc store :old {:v 1} {:sync? true})
+               (finally (s/release-store store))))
+        (let [store (s/connect-store path :navigable? true)]
+          (try
+            (k/assoc store :new {:v 2} {:sync? true})
+            (is (= {:v 1} (k/get store :old nil {:sync? true}))
+                "the old blob still decodes")
+            (let [e (try (doall (s/project store {} [:v])) nil (catch Exception e e))]
+              (is (some? e))
+              (is (re-find #"before this store was navigable" (ex-message e)))
+              (is (= :old (:key (ex-data e))) "and it says WHICH key"))
+            (finally (s/release-store store))))
+        (finally (delete-dir (File. path)))))))

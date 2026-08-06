@@ -111,7 +111,7 @@
    after a version bump. `:format` forces the decision either way.
 
    Returns `{:key-format :v1|:v2 :versioned? bool}`."
-  [env path requested versioned?]
+  [env path requested versioned? navigable?]
   (let [marker (read-format-marker env)
         detected (cond
                    marker                (:format-version marker)
@@ -125,10 +125,17 @@
                        :path path})))
     (cond
       (= detected :new)
-      (do (n/lmdb-put env format-marker-key
-                      (boring/encode {:format-version current-format-version
-                                      :versioned? (boolean versioned?)}))
-          {:key-format :v2 :versioned? (boolean versioned?)})
+      ;; NAVIGABLE BY DEFAULT for a new store. Stringref buys ~17% on
+      ;; repeated-string data and costs a little on data without it, and in
+      ;; exchange it makes a blob unnavigable -- so projection, the thing this
+      ;; store is fastest at, is unavailable. Paying the space by default and
+      ;; letting a size-critical deployment opt out is the better trade.
+      (let [nav? (if (some? navigable?) (boolean navigable?) true)]
+        (n/lmdb-put env format-marker-key
+                    (boring/encode {:format-version current-format-version
+                                    :versioned? (boolean versioned?)
+                                    :navigable? nav?}))
+        {:key-format :v2 :versioned? (boolean versioned?) :navigable? nav?})
 
       (= detected 1)
       (do (when-not (= requested :v1)
@@ -138,7 +145,7 @@
                            "(konserve-lmdb.migrate/migrate-store! \"" path "\" "
                            "\"<new-path>\" opts). v1 support will be removed in "
                            "a future release.")))
-          {:key-format :v1 :versioned? false})
+          {:key-format :v1 :versioned? false :navigable? false})
 
       (= detected current-format-version)
       (do (when (and (some? versioned?)
@@ -152,7 +159,17 @@
                                  "explicit.")
                             {:type :store-configuration-error
                              :backend "konserve-lmdb" :path path})))
-          {:key-format :v2 :versioned? (boolean (:versioned? marker))})
+          ;; An EXISTING store keeps whatever it was created with, so flipping
+          ;; the default cannot change the encoding of a store already in use.
+          ;; Unlike :versioned?, this may be overridden freely: the formats
+          ;; interoperate on read -- boring decodes both -- so the only
+          ;; consequence is that blobs written before the switch stay
+          ;; unnavigable, which `project` reports per key.
+          {:key-format :v2
+           :versioned? (boolean (:versioned? marker))
+           :navigable? (if (some? navigable?)
+                         (boolean navigable?)
+                         (boolean (:navigable? marker)))})
 
       :else
       (throw (ex-info (str "Store at " path " declares format version " detected
@@ -681,7 +698,8 @@
               ;; before this store spoke boring are still on disk and still
               ;; decode.
               handlers (or type-handlers (buf/create-handler-registry [] {}))
-              {:keys [key-format versioned?]} (detect-format! env path format versioned?)]
+              {:keys [key-format versioned? navigable?]}
+          (detect-format! env path format versioned? navigable?)]
           ;; locks is always nil - we use LMDB transactions for atomicity
           ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
           (->LMDBStore env path nil (atom {}) handlers registry index
@@ -1095,9 +1113,25 @@
      (make-range store spec true
                  (fn [[kb vb]]
                    [(decode-key kf kb)
-                    (let [cur (reduce (fn [c k] (when c (clojure.core/get c k)))
-                                      (nav/source ^bytes vb opts)
-                                      full)]
+                    (let [cur (try
+                                (reduce (fn [c k] (when c (clojure.core/get c k)))
+                                        (nav/source ^bytes vb opts)
+                                        full)
+                                (catch Exception e
+                                  ;; Almost always a blob written before the
+                                  ;; store became navigable. Stores mix freely
+                                  ;; on read, so this is a per-key condition
+                                  ;; rather than a store-level one.
+                                  (throw (ex-info
+                                          (str "Cannot navigate the value at key "
+                                               (pr-str (decode-key kf kb))
+                                               ". It was most likely written "
+                                               "before this store was navigable; "
+                                               "stringref blobs cannot be "
+                                               "navigated. Rewrite the key, or "
+                                               "use scan, which decodes.")
+                                          {:type :konserve-lmdb/unnavigable-value
+                                           :key (decode-key kf kb)} e))))]
                       (if cur (nav/value cur) not-found))])
                  "project"))))
 
