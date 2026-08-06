@@ -220,3 +220,27 @@ Versioned mode gives a **pinned read**: a consistent snapshot over an ordered
 keyspace without holding a transaction open. Neither Postgres nor MongoDB
 offers a stable map-reduce window of that shape. That is not a performance
 claim and should not be benchmarked as one, but it is a genuine difference.
+
+### A commercial angle: boring-backed JSONB in pg-datahike
+
+`../pg-datahike` mimics Postgres JSONB. It could instead store boring blobs and
+project out of them, which would put this fetch path in front of Postgres users
+directly.
+
+**Do not assume the win.** Postgres JSONB is more navigable than a naive reading
+suggests: its on-disk form carries a per-key offset header, so a path lookup
+inside an object is closer to a binary search than to a full parse. The
+plausible advantages are narrower and need measuring rather than asserting:
+
+- **TOAST.** A large JSONB value is chunked and must be detoasted before a path
+  is walked. Whether boring bytes in a `bytea` avoid enough of that to matter is
+  an open question — `bytea` toasts too.
+- **Arrays.** JSONB's offset header helps object keys; deep positional access
+  into a large array is where boring measured 218×.
+- **No conversion at the boundary.** A JSONB path result becomes a Postgres
+  datum and then a JDBC object; boring hands back a Clojure value from the
+  mapping.
+
+So the honest framing is "a candidate advantage on large arrays and at the
+conversion boundary", not "wipe the floor". The composite-query benchmark
+settles it either way, and Postgres is already installed on the dev machine.
