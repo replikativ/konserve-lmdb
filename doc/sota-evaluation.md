@@ -205,8 +205,10 @@ Three systems, same corpus, results cross-checked between them:
 
 **Postgres JSONB first.** It is the closest architecture — indexed paths plus an
 opaque document — `../pg-datahike` already targets it, and it is trivial to run.
-Its known weakness is exactly what projection avoids: a non-indexed path
-detoasts and parses the whole value per row.
+Its weakness is narrower than an earlier draft of this document claimed: a
+non-indexed path fully DETOASTS the value per row, but it does not then parse
+it — navigation is a binary search over a stride index. See the verified section
+below; detoast is the cost, parsing is not.
 
 For MongoDB, run a binary or container and read `explain("executionStats")`;
 that isolates storage and query from transport, which is both more rigorous
@@ -235,8 +237,10 @@ plausible advantages are narrower and need measuring rather than asserting:
 - **TOAST.** A large JSONB value is chunked and must be detoasted before a path
   is walked. Whether boring bytes in a `bytea` avoid enough of that to matter is
   an open question — `bytea` toasts too.
-- **Arrays.** JSONB's offset header helps object keys; deep positional access
-  into a large array is where boring measured 218×.
+- **Arrays.** RETRACTED — the stride index covers arrays too, not just object
+  keys, so JSONB positional access is bounded by the stride just as ours is.
+  boring's 218× was measured against boring's OWN linear scan, never against
+  JSONB. Do not carry that number into a Postgres comparison.
 - **No conversion at the boundary.** A JSONB path result becomes a Postgres
   datum and then a JDBC object; boring hands back a Clojure value from the
   mapping.
@@ -245,36 +249,67 @@ So the honest framing is "a candidate advantage on large arrays and at the
 conversion boundary", not "wipe the floor". The composite-query benchmark
 settles it either way, and Postgres is already installed on the dev machine.
 
-### What to read in Postgres before benchmarking against it
+### VERIFIED against the Postgres source
 
-Study the source before measuring, because the answer may already be there and
-it changes what the benchmark is testing.
+Read before benchmarking, because the answer was already in the source and it
+changes what the benchmark tests. All citations are to `../postgres` at the
+checkout used on 2026-08-05.
 
-The specific question: **does JSONB already do what boring's index does?**
+**JSONB is stride-indexed. Confirmed.** `src/include/utils/jsonb.h:180` defines
+`JB_OFFSET_STRIDE 32`: an absolute offset in every 32nd `JEntry`, a length in
+the rest. The rationale in the header comment (`jsonb.h:121-131`) is the same
+trade-off boring's index makes, argued the same way — all-offsets destroys TOAST
+compressibility, all-lengths makes random access O(N), so anchor every Nth
+entry. `getJsonbOffset` (`jsonb_util.c:137-155`) walks backwards to the nearest
+anchor, bounded by the stride.
 
-Recollection to VERIFY, not to trust — JSONB stores a `JEntry` array where most
-entries carry a LENGTH and every Nth entry carries an absolute OFFSET
-(`JB_OFFSET_STRIDE`, believed 32). That is the same stride-and-anchor scheme as
-boring's index nodes. If true, Postgres has had this since 9.4, unconditionally
-and without an opt-in, and our advantage is NOT "we have an index and they do
-not".
+**JSONB binary-searches sorted object keys. Confirmed.**
+`getKeyJsonValueFromContainer` (`jsonb_util.c:401-460`) is an explicit binary
+search; keys are sorted on input by `lengthCompareJsonbString` (length first,
+then bytes — a well-defined order, not a lexical one, which is fine for lookup).
 
-Files to look at:
+**So the "we have an index and they do not" claim is RETRACTED.** Postgres has
+had both halves since 9.4, unconditionally, with no opt-in — where boring needs
+`:index` plus canonical ordering to get the same property on maps.
 
-- `src/include/utils/jsonb.h` — `JEntry`, `JB_OFFSET_STRIDE`, container layout
-- `src/backend/utils/adt/jsonb_util.c` — `findJsonbValueFromContainer`: is
-  object key lookup a binary search over sorted keys? (JSONB sorts object keys
-  on input, which is exactly the canonical ordering we had to add.)
-- TOAST behaviour on path extraction: does a `jsonb_path_query` detoast the
-  whole datum, or can it slice? This is the strongest remaining candidate for a
-  real difference on large documents.
+Read the convergence the right way round: two independent designs arriving at
+sorted keys plus strided offsets is evidence that boring's design is CORRECT.
+That is worth more to us than beating a strawman would have been.
 
-If JSONB turns out to be stride-indexed and key-sorted, then the honest
-remaining advantages are: **deep positional access into large arrays**, **no
-datum-to-JDBC conversion**, and **whatever TOAST costs that boring in `bytea`
-avoids**. That is a narrower and more defensible claim, and it is the one worth
-measuring.
+### What actually survives: TOAST, and it is sharper than expected
 
-Note the convergence either way: two independent designs arriving at
-sorted keys plus strided offsets is evidence the design is right, not evidence
-that one of them is redundant.
+`PG_GETARG_JSONB_P` is `DatumGetJsonbP` (`jsonb.h:418`), which is
+`PG_DETOAST_DATUM` — a FULL detoast. There is no `DETOAST_DATUM_SLICE` anywhere
+in `src/backend/utils/adt/jsonfuncs.c`, and every path entry point in that file
+(`->`, `->>`, `jsonb_path_query`, `jsonb_extract_path`, ~12 sites) takes
+`PG_GETARG_JSONB_P`.
+
+**Every JSONB path extraction decompresses and reconstructs the entire document
+before its O(1) navigation runs.** The stride index is excellent, and it
+operates on a value that was just rebuilt in full.
+
+That is exactly the cost `project` does not pay: boring navigates the mapped
+bytes in place and materialises only the field. Irrelevant on a small document;
+it should dominate on a multi-MB OSM element or DOM dump.
+
+The second survivor is the conversion boundary: a JSONB path result becomes a
+Postgres datum and then a JDBC object.
+
+### The hypothesis, now falsifiable
+
+> Projection beats JSONB path extraction on LARGE documents because of detoast,
+> not because of indexing — and the advantage grows with document size and with
+> compressibility.
+
+It predicts we LOSE on small documents, where there is little to detoast and
+Postgres' unconditional index is at least as good as ours. That prediction is
+part of the claim and goes in the results table.
+
+The benchmark that settles it: the composite query above, with document size as
+the swept variable, `EXPLAIN (ANALYZE, BUFFERS)` on the Postgres side, and the
+same corpus on both. Postgres is installed on the dev machine.
+
+**Caveat for whoever runs it:** `bytea` toasts too. If boring blobs exceed the
+TOAST threshold they are also stored out of line — the question is whether
+reading them back costs less than detoast-plus-decompress-plus-navigate, not
+whether we escape TOAST entirely. Measure the crossover; do not assume it.
