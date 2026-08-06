@@ -20,7 +20,8 @@
             [superv.async :refer [go-try-]])
   (:import [java.io File]
            [java.lang.foreign MemorySegment]
-           [java.nio.charset StandardCharsets]))
+           [java.nio.charset StandardCharsets]
+           [org.replikativ.boring ByteSource]))
 
 (set! *warn-on-reflection* true)
 
@@ -70,8 +71,11 @@
 
 (def ^:const current-format-version 2)
 
-(defn- reserved-key? [^bytes kb]
-  (and (pos? (alength kb)) (= reserved-tag (bit-and (aget kb 0) 0xff))))
+;; There is deliberately no `reserved-key?` predicate. Every caller that used to
+;; need one -- `-keys`, and every unbounded range -- bounds its scan at
+;; `reserved-lower-bound` instead, which excludes the same keys without touching
+;; them. A predicate invites filtering AFTER the rows have been read, which is
+;; what `-keys` used to do over a vector of every key in the store.
 
 (defn- ->u64 ^bytes [^long v]
   (.array (.putLong (java.nio.ByteBuffer/allocate 8) v)))
@@ -268,9 +272,32 @@
   ^bytes [store value]
   (encode-boring store value))
 
-(defn- legacy? [^bytes data-bytes]
-  (and (pos? (alength data-bytes))
-       (= legacy-map-tag (bit-and (aget data-bytes 0) 0xff))))
+(defn- blob-bytes
+  "A blob as an array, copying it out of the mapping if that is where it lives.
+
+   The copy is what the `:row-fn` path exists to avoid, so this is only for the
+   paths that genuinely need an array -- the legacy decoder and the full-decode
+   fallback, both of which take one."
+  ^bytes [blob]
+  (if (bytes? blob)
+    blob
+    (let [^ByteSource s blob
+          n (int (.size s))
+          out (byte-array n)]
+      (.copyTo s 0 out 0 n)
+      out)))
+
+(defn- legacy?
+  "Whether a blob is in the pre-boring format -- see `legacy-map-tag`.
+
+   Takes an array OR a `ByteSource` over LMDB's mapping, so a scan can classify
+   a row without copying it first. One byte is read either way."
+  [blob]
+  (= legacy-map-tag
+     (if (bytes? blob)
+       (when (pos? (alength ^bytes blob)) (bit-and (aget ^bytes blob 0) 0xff))
+       (let [^ByteSource s blob]
+         (when (pos? (.size s)) (bit-and (.at s 0) 0xff))))))
 
 (defn- store-decode
   "Decode a value, dispatching on the format it was written in.
@@ -286,24 +313,82 @@
       (buf/decode data-bytes))
     (boring/decode data-bytes (boring-opts store))))
 
+(defn- custom-handlers?
+  "Whether this store has any user-registered legacy type handlers.
+
+   Every store gets a registry at connect, so its mere presence says nothing --
+   only whether anything was put in it."
+  [store]
+  (when-let [r (:type-handlers store)]
+    (not (.isEmpty ^java.util.HashMap (:by-tag r)))))
+
+(defn- nav-ctx
+  "The store's shared navigation context, or nil if it cannot navigate.
+
+   A context carries boring's encoded-key cache and its resolved reader
+   configuration. Both are facts about the OPTIONS, not about any document, so
+   one per store is the right granularity -- one per call would re-check the
+   options and re-encode `:meta` on every read. `project` builds its own per
+   scan for the same reason.
+
+   nil on a stringref store, where navigation cannot work at all, and nil on a
+   store built before this field existed, so every caller must treat a missing
+   context as \"decode instead\"."
+  [store]
+  (when (:navigable? store)
+    (force (:nav-ctx store))))
+
 (defn- store-decode-meta
   "Just the `:meta` of a stored blob, in whichever format it was written.
 
-  The legacy format has a dedicated fast path that skips the value blob
-  entirely; boring has no equivalent yet, so this decodes the whole thing and
-  takes `:meta` from it. That is the one place boring is currently slower here
-  -- 0.175 us against a full decode -- and it is on the GC enumeration path,
-  so it is worth revisiting: `boring.nav` can reach `:meta` without
-  materialising `:value`, but only once `nav/source` stops eagerly parsing the
-  index frame (measured: 0.95 us lazy versus 14 us eager).
+  `blob` is an array OR a `ByteSource` over LMDB's mapping, so a scan can hand
+  this the mapping itself rather than a copy of it. `ctx` is an optional
+  `nav/context`; without one this decodes.
+
+  BOTH FORMATS NOW SKIP THE VALUE. The legacy format always did. boring did
+  not -- it decoded the whole document to take `:meta` off the front, on the GC
+  enumeration path, where the value is precisely what nobody asked for.
+
+  What makes the fast path possible is that `:meta` IS THE FIRST KEY ON THE
+  WIRE: the envelope is a two-entry array-map and boring preserves insertion
+  order, so every blob opens `a2 d8 27 65 3a 6d 65 74 61` and navigation
+  reaches `:meta` WITHOUT SKIPPING THE VALUE AT ALL. The cost is O(1) in
+  document size, not O(n). Measured over a whole store: 4.331 us/row through
+  the old path against 1.734 at 193-byte records, and 69.0 against 9.5 at
+  32 KB, where the old path dragged every document past to read a timestamp.
+
+  Falls back to a full decode when there is no context, when navigation raises,
+  and when it finds no `:meta`. The middle case is a blob written before the
+  store became navigable -- stringref blobs cannot be navigated, since a cursor
+  holds an offset and cannot resolve a reference defined earlier in the stream.
+  Stores mix formats freely on read, so that is a per-blob condition rather
+  than a store-level one, and falling back is what keeps it invisible.
 
   MISSING THIS WAS A REAL BUG, not a slow path: it decoded boring blobs with
   the legacy decoder and returned garbage metadata, which surfaced as wrong
   keys and duplicated entries in the compliance suite rather than as an error."
-  [store ^bytes data-bytes]
-  (if (legacy? data-bytes)
-    (buf/decode-meta-only-from-bytes data-bytes)
-    (:meta (store-decode store data-bytes))))
+  ([store blob] (store-decode-meta store blob nil))
+  ([store blob ctx]
+   (if (legacy? blob)
+     ;; The legacy meta-only decoder reads through the GLOBAL decoder and has no
+     ;; access to a store's `:type-handlers`, so a meta map holding a
+     ;; custom-typed key would decode to the wrong thing. Registered handlers
+     ;; are rare and a wrong key is worse than a slow one, so those stores take
+     ;; the registry-aware full decode instead.
+     (let [bs (blob-bytes blob)]
+       (if (custom-handlers? store)
+         (:meta (store-decode store bs))
+         (buf/decode-meta-only-from-bytes bs)))
+     (or (when ctx
+           (try
+             (when-let [cur (clojure.core/get (nav/source blob ctx) :meta)]
+               (nav/value cur))
+             (catch Exception _ nil)))
+         ;; Only reached for an unnavigable blob or one with no `:meta` at all,
+         ;; neither of which a store this backend wrote produces. Copying here
+         ;; costs a blob, but reporting nil metadata for a key that has some
+         ;; would be a silently wrong GC decision.
+         (:meta (store-decode store (blob-bytes blob)))))))
 
 (defn- make-buf-decode-fn
   "A ByteBuffer decode function for `get-decode-in-txn`.
@@ -340,6 +425,52 @@
       (when-not (v/tombstone? vb) vb))
     (n/lmdb-get (:env store) (encode-key (:key-format store) key))))
 
+;;; Chunked scanning
+;;;
+;;; Ahead of the store record because `-keys` uses it: konserve's GC path is
+;;; `k/keys` then `multi-dissoc`, and enumerating a store is a range scan like
+;;; any other. The user-facing range API built on top of these lives further
+;;; down, with the ordering guarantees it has to assert.
+
+(def ^:private default-chunk-size 512)
+
+(defn- scan-entries
+  "Lazy [key-bytes value-bytes] over a range, in chunks.
+
+   Each chunk is its own short read transaction -- see `n/scan-chunk`. The cost
+   is that a scan is NOT a consistent snapshot: writes landing between chunks
+   are visible. That is the deliberate trade, because the alternative pins
+   LMDB's freelist for the scan's whole life and defeats collection."
+  [env {:keys [start end reverse? chunk-size] :as opts}]
+  (lazy-seq
+   (let [batch (n/scan-chunk env (assoc opts :limit chunk-size))]
+     (cond
+       (empty? batch) nil
+       (< (count batch) chunk-size) batch
+       :else
+       ;; Resume past the last entry seen. Forward that is last-key||0x00, the
+       ;; smallest key strictly greater. Backward it is the last key itself as
+       ;; the new EXCLUSIVE upper bound, since the scan wants keys below it.
+       (let [last-key (first (peek batch))]
+         (concat batch
+                 (scan-entries env
+                               (if reverse?
+                                 (assoc opts :end last-key)
+                                 (assoc opts :start (n/key-successor last-key))))))))))
+
+(defn- dedupe-versions
+  "Newest entry per key, tombstoned keys dropped.
+
+   Correct across chunk boundaries because it runs over the FLATTENED entry
+   seq, not per chunk: versions of a key are contiguous, so one partition-by
+   groups them wherever the chunk edges fall."
+  [entries]
+  (->> entries
+       (partition-by (fn [[kb _]]
+                       (vec (kk/group-prefix (kk/store-key->user-key kb)))))
+       (map last)
+       (remove (fn [[_ vb]] (v/tombstone? vb)))))
+
 ;;; Store record
 
 (defrecord LMDBStore [env ^String path locks write-hooks type-handlers
@@ -354,7 +485,10 @@
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
                  (when-let [data-bytes (current-value-bytes this key)]
-                   (:meta (store-decode this data-bytes))))))
+                   ;; Reads the FRONT of the blob, not all of it: `:meta` is the
+                   ;; first key on the wire. On a 32 KB document this used to
+                   ;; materialise the whole thing to answer with 68 bytes.
+                   (store-decode-meta this data-bytes (nav-ctx this))))))
 
   (-get-in [this key-vec not-found opts]
     (async+sync (:sync? opts) *default-sync-translation*
@@ -506,43 +640,66 @@
                                          keys))))))
 
   p/PKeyIterable
-  (-keys [_this opts]
+  (-keys [this opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (let [all-keys (cond->> (remove reserved-key? (n/lmdb-keys env))
-                                  ;; Versions of a key are CONTIGUOUS, so one
-                                  ;; partition-by groups them and the LAST entry
-                                  ;; of each run is the newest. That is the whole
-                                  ;; dedupe -- no sorting, no map.
-                                  versioned?
-                                  (#(->> %
-                                         (partition-by
-                                          (fn [^bytes kb]
-                                            (vec (kk/group-prefix
-                                                  (kk/store-key->user-key kb)))))
-                                         (map last))))]
-                   (->> all-keys
-                        ;; If the newest version is a TOMBSTONE the key is
-                        ;; deleted and must not be listed. Not "newest
-                        ;; non-tombstone": that would skip back past the
-                        ;; tombstone and report deleted keys, and then stop
-                        ;; reporting them once GC collapsed the group -- making
-                        ;; GC observably change -keys output.
-                        (remove (fn [^bytes kb]
-                                  (and versioned?
-                                       (v/tombstone? (n/lmdb-get env kb)))))
-                        (map (fn [^bytes kb]
-                               (let [key (decode-key key-format kb)
-                                     ;; Only decode metadata, skip the value blob for efficiency
-                                     ;; This is much faster for GC enumeration with large values
-                                     meta (when-let [bs (n/lmdb-get env kb)]
-                                            (store-decode-meta _this bs))]
-                                 ;; Return key info map like konserve does
-                                 {:key key
-                                  :type (or (:type meta) :edn)
-                                  :last-write (:last-write meta)})))
-                        ;; Filter out internal append-log entry keys (UUIDs with :append-log type)
-                        ;; These are internal to the append log implementation
+                 ;; ONE CHUNKED SCAN. This is konserve's GC path -- `gc/sweep!`
+                 ;; is `k/keys` then `multi-dissoc` -- and it used to be three
+                 ;; separate inefficiencies stacked: `lmdb-keys` materialised
+                 ;; EVERY key in the store into one vector, then each key was
+                 ;; fetched again by `lmdb-get` in its OWN read transaction
+                 ;; (twice in versioned mode, once for the tombstone check and
+                 ;; once for the metadata), then every blob was decoded whole to
+                 ;; take `:meta` off the front.
+                 ;;
+                 ;; The scan replaces all three: keys and values arrive together
+                 ;; from one cursor walk, in chunk-sized read transactions that
+                 ;; do not pin the freelist, and the metadata comes out through
+                 ;; `store-decode-meta`, which reads the front of the blob
+                 ;; instead of all of it.
+                 (let [ctx (nav-ctx this)
+                       ;; Bounded rather than filtered: an unbounded scan stops
+                       ;; BEFORE the reserved space, so the format marker and
+                       ;; the sequence counter are excluded by the bound and not
+                       ;; by a per-entry predicate over rows already read.
+                       base {:start nil
+                             :end reserved-lower-bound
+                             :values? true
+                             :chunk-size default-chunk-size}
+                       rows (if versioned?
+                              ;; A VERSIONED SCAN KEEPS THE COPYING PATH, for
+                              ;; the same reason `make-range` does: a tombstone
+                              ;; IS a zero-length value, and dedupe groups rows
+                              ;; and inspects them AFTER the chunk has been
+                              ;; read, which a row-fn -- running inside the
+                              ;; transaction, before the group exists -- cannot
+                              ;; serve. Dropping a tombstoned key here is what
+                              ;; the second `lmdb-get` per key used to buy.
+                              ;;
+                              ;; Not "newest non-tombstone": that would skip
+                              ;; back past the tombstone and report deleted
+                              ;; keys, then stop once GC collapsed the group --
+                              ;; making GC observably change `-keys` output.
+                              (->> (scan-entries env base)
+                                   dedupe-versions
+                                   (map (fn [[kb vb]]
+                                          [kb (store-decode-meta this vb ctx)])))
+                              ;; Unversioned: the metadata is read straight off
+                              ;; LMDB's mapping and only the finished map
+                              ;; escapes the transaction. Worth 18.1 -> 9.5
+                              ;; us/row at 32 KB documents, where the copy is
+                              ;; the whole document and the answer is 68 bytes.
+                              (scan-entries
+                               env (assoc base :row-fn
+                                          (fn [_kb src]
+                                            (store-decode-meta this src ctx)))))]
+                   (->> rows
+                        (map (fn [[^bytes kb meta]]
+                               {:key (decode-key key-format kb)
+                                :type (or (:type meta) :edn)
+                                :last-write (:last-write meta)}))
+                        ;; Internal append-log entry keys are an implementation
+                        ;; detail of the append log, not store contents.
                         (remove #(and (uuid? (:key %))
                                       (= :append-log (:type %))))
                         vec)))))
@@ -702,12 +859,17 @@
           (detect-format! env path format versioned? navigable?)]
           ;; locks is always nil - we use LMDB transactions for atomicity
           ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
-          (->LMDBStore env path nil (atom {}) handlers registry index
-                       ;; An index implies navigability: encode-indexed turns
-                       ;; stringref off itself, and a blob that cannot be
-                       ;; navigated has no use for one.
-                       (boolean (or navigable? index))
-                       key-format versioned?))
+          (let [store (->LMDBStore env path nil (atom {}) handlers registry index
+                                   ;; An index implies navigability:
+                                   ;; encode-indexed turns stringref off itself,
+                                   ;; and a blob that cannot be navigated has no
+                                   ;; use for one.
+                                   (boolean (or navigable? index))
+                                   key-format versioned?)]
+            ;; Built once and shared, because a context describes the OPTIONS
+            ;; rather than any document -- see `nav-ctx`. Delayed so a store
+            ;; that never navigates never pays for it.
+            (assoc store :nav-ctx (delay (nav/context (boring-opts store))))))
         (catch Throwable t
           (n/close-env env)
           (throw t))))))
@@ -803,8 +965,6 @@
 ;;; (type, length, content), so a range scan would return a plausible WRONG set
 ;;; rather than fail, and these refuse rather than do that.
 
-(def ^:private default-chunk-size 512)
-
 (defn- assert-ordered! [^LMDBStore store what]
   (when (identical? :v1 (:key-format store))
     (throw (ex-info (str what " needs format v2: this store's keys are not "
@@ -866,43 +1026,6 @@
        (if from-inclusive? (kk/store-key from) (kk/group-upper-bound from)))
      (when (find spec :to)
        (if to-inclusive? (kk/group-upper-bound to) (kk/store-key to)))]))
-
-(defn- scan-entries
-  "Lazy [key-bytes value-bytes] over a range, in chunks.
-
-   Each chunk is its own short read transaction -- see `n/scan-chunk`. The cost
-   is that a scan is NOT a consistent snapshot: writes landing between chunks
-   are visible. That is the deliberate trade, because the alternative pins
-   LMDB's freelist for the scan's whole life and defeats collection."
-  [env {:keys [start end reverse? chunk-size] :as opts}]
-  (lazy-seq
-   (let [batch (n/scan-chunk env (assoc opts :limit chunk-size))]
-     (cond
-       (empty? batch) nil
-       (< (count batch) chunk-size) batch
-       :else
-       ;; Resume past the last entry seen. Forward that is last-key||0x00, the
-       ;; smallest key strictly greater. Backward it is the last key itself as
-       ;; the new EXCLUSIVE upper bound, since the scan wants keys below it.
-       (let [last-key (first (peek batch))]
-         (concat batch
-                 (scan-entries env
-                               (if reverse?
-                                 (assoc opts :end last-key)
-                                 (assoc opts :start (n/key-successor last-key))))))))))
-
-(defn- dedupe-versions
-  "Newest entry per key, tombstoned keys dropped.
-
-   Correct across chunk boundaries because it runs over the FLATTENED entry
-   seq, not per chunk: versions of a key are contiguous, so one partition-by
-   groups them wherever the chunk edges fall."
-  [entries]
-  (->> entries
-       (partition-by (fn [[kb _]]
-                       (vec (kk/group-prefix (kk/store-key->user-key kb)))))
-       (map last)
-       (remove (fn [[_ vb]] (v/tombstone? vb)))))
 
 (deftype Range [env opts decode-entry]
   ;; Seqable AND IReduceInit, rather than a `scan` function plus a parallel

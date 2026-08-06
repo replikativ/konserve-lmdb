@@ -1,0 +1,219 @@
+(ns konserve-lmdb.metadata-test
+  "Reading `:meta` without reading the value, and enumerating a whole store.
+
+   `-keys` is konserve's GC path -- `konserve.gc/sweep!` is `k/keys` then
+   `multi-dissoc` -- and it changed shape twice over: it now walks the store in
+   CHUNKS rather than materialising every key at once, and it reads metadata by
+   NAVIGATING to `:meta` rather than decoding the document that follows it.
+
+   Both changes have failure modes the old shape did not have. Chunking can drop
+   or duplicate entries at a boundary, which 20-key tests never reach. Navigation
+   can silently disagree with the decoder -- that whole class is why boring grew
+   `nav-conformance` -- and here it would surface as GC seeing the wrong set. So
+   every assertion below compares against a FULL DECODE of the same blob rather
+   than against a literal, and the stores are sized to cross the 512-entry chunk
+   boundary."
+  (:require [clojure.test :refer [deftest is testing]]
+            [konserve.core :as k]
+            [konserve-lmdb.store :as s]
+            [konserve-lmdb.native :as n]
+            [boring.core :as boring])
+  (:import [java.io File]
+           [java.util UUID]))
+
+(defn- tmp-path [] (str "/tmp/klmdb-meta-" (UUID/randomUUID)))
+
+(defn- delete-dir [^File dir]
+  (when (.exists dir)
+    (doseq [^File f (.listFiles dir)] (.delete f))
+    (.delete dir)))
+
+(defmacro with-store [[sym & opts] & body]
+  `(let [path# (tmp-path)
+         ~sym (s/connect-store path# ~@opts)]
+     (try ~@body
+          (finally (s/release-store ~sym) (delete-dir (File. ^String path#))))))
+
+;; Over the 512-entry chunk size, so a scan has to stitch and every boundary
+;; case is actually reached rather than argued about.
+(def ^:private n-keys 1300)
+
+(defn- big [i]
+  {:id i :body (vec (range (* 100 (inc (mod (long i) 20))))) :tag (str "doc-" i)})
+
+(defn- small [i] {:id i :name (str "user-" i)})
+
+(defn- mixed [i] (if (zero? (mod (long i) 7)) (big i) (small i)))
+
+(defn- decoded-meta
+  "`:meta` the slow, unambiguous way: fetch the blob and decode all of it.
+
+   The reference every fast path is checked against."
+  [store key]
+  (let [bs (#'s/current-value-bytes store key)]
+    (:meta (#'s/store-decode store bs))))
+
+(defn- fill! [store f n]
+  (doseq [i (range n)] (k/assoc store [:u i] (f i) {:sync? true}))
+  store)
+
+;;; -keys
+
+(deftest keys-crosses-chunk-boundaries
+  (testing "every key exactly once, whatever the chunking. The old -keys built
+            one vector of every key in the store and could not get this wrong;
+            the chunked scan resumes from the last key seen, and an off-by-one
+            there either repeats an entry or skips one."
+    (doseq [nav? [true false]]
+      (with-store [store :navigable? nav?]
+        (fill! store mixed n-keys)
+        (let [ks (map :key (k/keys store {:sync? true}))]
+          (is (= n-keys (count ks)) (str "navigable? " nav? ": no entry lost"))
+          (is (= n-keys (count (set ks))) (str "navigable? " nav? ": none repeated"))
+          (is (= (set (map (fn [i] [:u i]) (range n-keys))) (set ks))))))))
+
+(deftest keys-metadata-agrees-with-a-full-decode
+  (testing "navigating to :meta must answer exactly as decoding the whole blob.
+            This is the conformance check: a navigator that disagrees with its
+            decoder is worse than a slow one, because GC believes it."
+    (with-store [store :navigable? true]
+      (fill! store mixed n-keys)
+      (let [by-key (into {} (map (juxt :key identity)) (k/keys store {:sync? true}))]
+        (is (= n-keys (count by-key)))
+        (doseq [i (range 0 n-keys 11)]                  ; sampled: 1300 decodes is slow
+          (let [key [:u i]
+                m (decoded-meta store key)
+                entry (get by-key key)]
+            (is (= (:type m) (:type entry)) (str "type at " key))
+            (is (= (:last-write m) (:last-write entry)) (str ":last-write at " key))
+            (is (= key (:key entry)))))))))
+
+(deftest keys-reports-nothing-for-an-empty-store
+  (with-store [store :navigable? true]
+    (is (= [] (k/keys store {:sync? true}))
+        "the format marker lives in the reserved space and must not be listed")))
+
+(deftest keys-excludes-the-reserved-space
+  (testing "the format marker and the sequence counter are excluded by the scan
+            BOUND rather than by a predicate over rows already read, so a
+            reserved key must never reach the decoder -- where it would throw
+            rather than be filtered."
+    (with-store [store :navigable? true :versioned? true]
+      (fill! store small 20)
+      (let [raw (count (n/lmdb-keys (:env store)))
+            listed (count (k/keys store {:sync? true}))]
+        (is (> raw listed) "the store really does hold reserved keys")
+        (is (= 20 listed))))))
+
+;;; -get-meta
+
+(deftest get-meta-agrees-with-a-full-decode
+  (testing "on both encodings, and on documents big enough that reading the
+            value would dominate -- which is the case the fast path exists for."
+    (doseq [nav? [true false]]
+      (with-store [store :navigable? nav?]
+        (doseq [i (range 40)] (k/assoc store [:u i] (big i) {:sync? true}))
+        (doseq [i (range 0 40 3)]
+          (let [key [:u i]]
+            (is (= (decoded-meta store key)
+                   (k/get-meta store key nil {:sync? true}))
+                (str "navigable? " nav? " at " key))))))))
+
+(deftest get-meta-is-absent-for-an-unknown-key
+  (with-store [store :navigable? true]
+    (k/assoc store :a 1 {:sync? true})
+    (is (nil? (k/get-meta store :missing nil {:sync? true})))))
+
+(deftest metadata-survives-a-value-that-looks-like-metadata
+  (testing "navigation walks the envelope by key, not by position, so a value
+            that itself contains a :meta entry must not be mistaken for the
+            envelope's own."
+    (with-store [store :navigable? true]
+      (k/assoc store :a {:meta {:key [:decoy] :type :nope} :value :decoy}
+               {:sync? true})
+      (let [m (k/get-meta store :a nil {:sync? true})]
+        (is (= :a (:key m)) "the envelope's key, not the decoy's")
+        (is (= :edn (:type m)))
+        (is (= (decoded-meta store :a) m))))))
+
+;;; Mixed formats
+
+(deftest metadata-reads-across-both-encodings-in-one-store
+  (testing "a store holds a mix indefinitely -- stringref blobs written before
+            it became navigable cannot be navigated at all, and must fall back
+            to a decode rather than raise. Formats are a per-blob fact."
+    (let [path (tmp-path)]
+      (try
+        (let [plain (s/connect-store path)]                     ; stringref
+          (doseq [i (range 30)] (k/assoc plain [:u i] (big i) {:sync? true}))
+          (s/release-store plain))
+        (let [store (s/connect-store path :navigable? true)]    ; now navigable
+          (try
+            (doseq [i (range 30 60)] (k/assoc store [:u i] (big i) {:sync? true}))
+            (is (= 60 (count (k/keys store {:sync? true})))
+                "both encodings enumerate")
+            (doseq [i [0 15 29 30 45 59]]
+              (is (= (decoded-meta store [:u i])
+                     (k/get-meta store [:u i] nil {:sync? true}))
+                  (str "metadata agrees at " i)))
+            (finally (s/release-store store))))
+        (finally (delete-dir (File. ^String path)))))))
+
+;;; Versioned mode
+
+(deftest versioned-keys-dedupes-across-chunk-boundaries
+  (testing "a version group can straddle a chunk edge, so dedupe runs over the
+            FLATTENED entry seq rather than per chunk. With three versions each
+            and 1300 keys the groups land on boundaries repeatedly."
+    (with-store [store :navigable? true :versioned? true]
+      (dotimes [pass 3]
+        (doseq [i (range n-keys)] (k/assoc store [:u i] {:id i :pass pass} {:sync? true})))
+      (let [ks (map :key (k/keys store {:sync? true}))]
+        (is (= n-keys (count ks)) "each key once, not once per version")
+        (is (= n-keys (count (set ks))))
+        (is (= {:id 7 :pass 2} (k/get store [:u 7] nil {:sync? true}))
+            "the newest version is the one that survives")))))
+
+(deftest versioned-keys-hides-tombstones-across-chunk-boundaries
+  (testing "a tombstone IS a zero-length value, so the versioned path keeps
+            reading values -- and must drop the key whose NEWEST version is a
+            tombstone, wherever the chunk edges happen to fall."
+    (with-store [store :navigable? true :versioned? true]
+      (doseq [i (range n-keys)] (k/assoc store [:u i] {:id i} {:sync? true}))
+      (doseq [i (range 0 n-keys 2)] (k/dissoc store [:u i] {:sync? true}))
+      (let [ks (set (map :key (k/keys store {:sync? true})))]
+        (is (= (count (range 1 n-keys 2)) (count ks)))
+        (is (= (set (map (fn [i] [:u i]) (range 1 n-keys 2))) ks)
+            "exactly the keys that were not deleted")))))
+
+(deftest versioned-keys-metadata-agrees-with-a-full-decode
+  (with-store [store :navigable? true :versioned? true]
+    (doseq [i (range 60)] (k/assoc store [:u i] (big i) {:sync? true}))
+    (doseq [i (range 0 60 2)] (k/assoc store [:u i] (big (+ i 1000)) {:sync? true}))
+    (let [by-key (into {} (map (juxt :key identity)) (k/keys store {:sync? true}))]
+      (doseq [i (range 0 60 5)]
+        (let [key [:u i]]
+          (is (= (:last-write (decoded-meta store key))
+                 (:last-write (get by-key key)))
+              (str ":last-write of the NEWEST version at " key)))))))
+
+;;; The blob really is being navigated, not decoded
+
+(deftest meta-is-the-first-key-on-the-wire
+  (testing "the whole fast path rests on this: the envelope is a two-entry
+            array-map and boring preserves insertion order, so navigation
+            reaches :meta WITHOUT skipping the value. If a future change
+            reorders the envelope the reads stay correct but silently become
+            O(document) again, which no other test would notice."
+    (with-store [store :navigable? true]
+      (k/assoc store :a {:big (vec (range 5000))} {:sync? true})
+      (let [bs (#'s/current-value-bytes store :a)
+            ;; Stringref off, which is what a navigable store writes -- the
+            ;; standalone encoding would open with the stringref namespace tag
+            ;; (d9 0100) that a navigable blob does not carry.
+            head (boring/encode :meta (assoc (#'s/boring-opts store) :stringref false))
+            n (alength ^bytes head)]
+        (is (= 0xa2 (bit-and (aget ^bytes bs 0) 0xff))
+            "the blob opens with a two-entry map head")
+        (is (= (seq head) (seq (java.util.Arrays/copyOfRange ^bytes bs 1 (inc n))))
+            "and its FIRST entry, immediately after that head, is :meta")))))
