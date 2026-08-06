@@ -421,3 +421,23 @@
                   "with nothing repeated, stringref costs rather than saves"))
             (finally (run! s/release-store [plain nav idx]))))
         (finally (run! #(delete-dir (File. %)) [p1 p2 p3]))))))
+
+(deftest project-through-a-vector-index
+  (testing "boring's Cursor answers `get` with an integer index as nil on a
+            plain array -- a present element reported absent -- so a path
+            through a vector silently produced the not-found value. `nth` is
+            the accessor that works."
+    (let [path (tmp-path) store (nav-store path)]
+      (try
+        (doseq [i (range 20)]
+          (k/assoc store ["u" i]
+                   {:id i :events (vec (for [j (range 10)] {:seq j :path (str "/p/" i "/" j)}))}
+                   {:sync? true}))
+        (is (= (mapv (fn [i] [["u" i] (str "/p/" i "/3")]) (range 20))
+               (vec (s/project store {:prefix ["u"]} [:events 3 :path])))
+            "an index step must reach the element, not fall through to not-found")
+        (is (= (into {} (map (fn [[kk v]] [kk (get-in v [:events 3 :path])]))
+                     (s/scan store {:prefix ["u"]}))
+               (into {} (s/project store {:prefix ["u"]} [:events 3 :path])))
+            "and agree with decode+get-in")
+        (finally (s/release-store store) (delete-dir (File. path)))))))

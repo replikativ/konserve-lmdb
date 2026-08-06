@@ -1114,7 +1114,17 @@
                  (fn [[kb vb]]
                    [(decode-key kf kb)
                     (let [cur (try
-                                (reduce (fn [c k] (when c (clojure.core/get c k)))
+                                (reduce (fn [c k]
+                                          ;; `nth` for an integer step, not `get`.
+                                          ;; boring's Cursor answers `get` with an
+                                          ;; integer index as nil on a plain array
+                                          ;; -- a present element reported absent --
+                                          ;; so a path through a vector silently
+                                          ;; produced the not-found value.
+                                          (when c
+                                            (if (integer? k)
+                                              (nth c (long k) nil)
+                                              (clojure.core/get c k))))
                                         (nav/source ^bytes vb opts)
                                         full)
                                 (catch Exception e
