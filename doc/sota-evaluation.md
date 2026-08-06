@@ -244,3 +244,37 @@ plausible advantages are narrower and need measuring rather than asserting:
 So the honest framing is "a candidate advantage on large arrays and at the
 conversion boundary", not "wipe the floor". The composite-query benchmark
 settles it either way, and Postgres is already installed on the dev machine.
+
+### What to read in Postgres before benchmarking against it
+
+Study the source before measuring, because the answer may already be there and
+it changes what the benchmark is testing.
+
+The specific question: **does JSONB already do what boring's index does?**
+
+Recollection to VERIFY, not to trust — JSONB stores a `JEntry` array where most
+entries carry a LENGTH and every Nth entry carries an absolute OFFSET
+(`JB_OFFSET_STRIDE`, believed 32). That is the same stride-and-anchor scheme as
+boring's index nodes. If true, Postgres has had this since 9.4, unconditionally
+and without an opt-in, and our advantage is NOT "we have an index and they do
+not".
+
+Files to look at:
+
+- `src/include/utils/jsonb.h` — `JEntry`, `JB_OFFSET_STRIDE`, container layout
+- `src/backend/utils/adt/jsonb_util.c` — `findJsonbValueFromContainer`: is
+  object key lookup a binary search over sorted keys? (JSONB sorts object keys
+  on input, which is exactly the canonical ordering we had to add.)
+- TOAST behaviour on path extraction: does a `jsonb_path_query` detoast the
+  whole datum, or can it slice? This is the strongest remaining candidate for a
+  real difference on large documents.
+
+If JSONB turns out to be stride-indexed and key-sorted, then the honest
+remaining advantages are: **deep positional access into large arrays**, **no
+datum-to-JDBC conversion**, and **whatever TOAST costs that boring in `bytea`
+avoids**. That is a narrower and more defensible claim, and it is the one worth
+measuring.
+
+Note the convergence either way: two independent designs arriving at
+sorted keys plus strided offsets is evidence the design is right, not evidence
+that one of them is redundant.
