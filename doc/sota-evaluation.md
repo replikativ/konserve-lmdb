@@ -154,3 +154,69 @@ index verdicts taken on maps that were never sorted. Each came from measuring
 before verifying.
 
 **Every measurement from here asserts correctness in the same run.**
+
+---
+
+## Correction: the secondary-index gap is a composition, not a hole
+
+The section above lists "no secondary index on document content" as a gap.
+That is wrong as stated. **datahike has secondary indices**, so the architecture
+is index-then-fetch, as in any database:
+
+- **datahike indices** narrow millions of documents to thousands, on the fields
+  actually filtered on
+- **konserve-lmdb + `project`** handles the remainder without materialising
+  anything
+
+What is unusual is the FETCH CONSTANT: 14 µs to pull a field out of a 7 MB
+document, flat in document size. That is what makes "scan the non-indexed
+remainder" viable at a scale where it normally is not.
+
+Indexing everything — datahike's unstructured mode — is the wrong answer for a
+DOM tree or an OSM extract, where most content is never queried. The hybrid
+(index the few fields you filter on, keep the rest opaque but cheaply
+projectable) is what Postgres JSONB users already do by hand.
+
+### The claim, scoped honestly
+
+> **We make "I did not index that field" affordable.** For indexed fields
+> everyone is O(log n). For non-indexed fields, Postgres and MongoDB must
+> materialise the document; projection reads it out of the mmap without
+> building it.
+
+At 1M documents a full projection scan is still ~14 s, so this is a claim about
+NARROWING — index down to thousands, then project cheaply — not about replacing
+indexes.
+
+### The benchmark should be the composite query
+
+Not the encoding micro-benchmark:
+
+> Find documents where `indexed_field = v` (thousands of hits out of millions),
+> then extract `deep.unindexed.path` from each.
+
+Three systems, same corpus, results cross-checked between them:
+
+| system | index | fetch |
+|---|---|---|
+| datahike + konserve-lmdb | datahike secondary index | `project`, zero-copy |
+| **Postgres JSONB** | GIN / expression index | `jsonb_path_query` |
+| MongoDB | index on the field | server-side, `explain(executionStats)` |
+
+**Postgres JSONB first.** It is the closest architecture — indexed paths plus an
+opaque document — `../pg-datahike` already targets it, and it is trivial to run.
+Its known weakness is exactly what projection avoids: a non-indexed path
+detoasts and parses the whole value per row.
+
+For MongoDB, run a binary or container and read `explain("executionStats")`;
+that isolates storage and query from transport, which is both more rigorous
+than subtracting round-trip time and generous to them. An earlier draft of this
+document said cloning it was not worth it — that is true of building from
+source and irrelevant to running it.
+
+### The semantics angle, which may matter more than speed
+
+Versioned mode gives a **pinned read**: a consistent snapshot over an ordered
+keyspace without holding a transaction open. Neither Postgres nor MongoDB
+offers a stable map-reduce window of that shape. That is not a performance
+claim and should not be benchmarked as one, but it is a genuine difference.
