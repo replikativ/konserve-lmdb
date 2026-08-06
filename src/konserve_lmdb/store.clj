@@ -1105,7 +1105,18 @@
                      {:type :store-configuration-error
                       :backend "konserve-lmdb" :path (:path store)})))
    (let [kf (:key-format store)
-         opts (boring-opts store)
+         ;; ONE CONTEXT FOR THE WHOLE SCAN, not one per blob. A context carries
+         ;; boring's encoded-key cache, and a path's keys are a fact about the
+         ;; path rather than about any document -- so opening a source per blob
+         ;; from a plain options map re-encoded every step of `full` for every
+         ;; row. Measured on 229-byte blobs: 1.535 us per document against
+         ;; 0.365 us through a context, with encoding the four keys of
+         ;; [:value :profile :address :city] alone accounting for 0.711 us.
+         ;;
+         ;; The per-document state -- the index, the shape cache -- still
+         ;; belongs to each source. Only the key cache is shared, because only
+         ;; it is document-independent.
+         ctx (nav/context (boring-opts store))
          ;; The value blob is a {:meta .. :value ..} wrapper, so every user path
          ;; is rooted at :value. Callers say what they mean about their data,
          ;; not about our envelope.
@@ -1125,7 +1136,7 @@
                                             (if (integer? k)
                                               (nth c (long k) nil)
                                               (clojure.core/get c k))))
-                                        (nav/source ^bytes vb opts)
+                                        (nav/source ^bytes vb ctx)
                                         full)
                                 (catch Exception e
                                   ;; Almost always a blob written before the
