@@ -1321,19 +1321,35 @@
 ;;; This is the loop SQLite runs. `jsonLookupStep` in sqlite/src/json.c walks an
 ;;; object by reading a header, comparing the label bytes, and skipping the
 ;;; value on a miss; `find-field` below is `bytesEqualAt` and `skipFrom` doing
-;;; exactly that. Measured over 20k 124-byte rows, one field, same machine, same
-;;; run:
+;;; exactly that. Measured over 20k 124-byte rows, one field, ONE RUN:
 ;;;
-;;;   project, into []                    0.792 us/row
-;;;   reduce over the same Range          0.473
-;;;   fold                                0.148
-;;;   SQLite JSONB, same query           ~0.100
-;;;   LMDB cursor floor                   0.034
+;;;   LMDB cursor floor, nothing read     0.018 us/row
+;;;   a hand-rolled loop, no API at all   0.197
+;;;   fold, :keys? false                  0.187
+;;;   fold, with keys                     0.235-0.259
+;;;   reduce over a project Range         0.430
+;;;   project, into []                    0.486
+;;;   SQLite JSONB, same query           ~0.100   (reference, separate run)
+;;;   Postgres JSONB                     ~0.130   (reference, separate run)
 ;;;
-;;; The remaining gap to SQLite is the konserve envelope, not the codec: a fold
-;;; over a BARE value -- one lookup instead of `:value` then the field -- runs
-;;; the same query at 0.088 us/row, faster than SQLite. Reaching `:value`
-;;; means skipping the whole `:meta` map first, and it is paid per row.
+;;; THE API IS NO LONGER IN THE WAY: a fold measures the same as the hand-rolled
+;;; loop it was modelled on, within a spread that run-to-run noise covers. It got
+;;; there by removing the two allocations that were per-row rather than per
+;;; answer -- the MemorySegment pair behind every value read, and the key array
+;;; copied only to test a range bound. What is left above the cursor floor is
+;;; the work: copy the row, walk it, materialise one field.
+;;;
+;;; Two things still separate this from SQLite, and neither is the codec:
+;;;
+;;;   THE KEY, worth 0.05-0.07 us/row, and unavoidable if the caller wants one
+;;;   -- it is a String, a vector and a boxed Long that have to exist. Hence
+;;;   `:keys? false`, which is not a micro-optimisation.
+;;;
+;;;   THE ENVELOPE, worth about 0.06. Reaching `:value` means skipping the whole
+;;;   `:meta` map, on every row. The same loop over a BARE value runs at 0.088
+;;;   us/row -- faster than SQLite. Within one blob one of the two accesses must
+;;;   skip the other, so only splitting metadata out of the value makes both
+;;;   O(1); see doc/plan-split-meta.md.
 
 (defn- find-field
   "Offset of the value for `probe` in the map at `off`, or -1.
@@ -1367,19 +1383,26 @@
 (defn- walk-path
   "Offset of the value at the end of `steps`, or -1 if any step is absent.
 
-   `steps` is the path already COMPILED: probe bytes for a key, a long for an
-   index. Encoding a path's keys per row measured 0.711 us of a 1.535 us
-   document read, which is why nothing here encodes anything."
-  ^long [^Reader r steps]
-  (let [n (count steps)]
+   `steps` is the path already COMPILED into an object array: probe bytes for a
+   key step, a boxed Long for an index step. Encoding a path's keys per row
+   measured 0.711 us of a 1.535 us document read, which is why nothing here
+   encodes anything.
+
+   TWO PARALLEL ARRAYS rather than one of mixed type, so the per-step dispatch
+   is a null check. Asking `integer?` would be a chain of five instanceof
+   checks, and asking `bytes?` is a class lookup plus a component-type
+   comparison; both run per step per row, and neither is needed when the shape
+   of the path is known before the scan starts."
+  ^long [^Reader r ^objects probes ^longs idxs]
+  (let [n (alength probes)]
     (loop [i 0 off 0]
       (if (or (neg? off) (= i n))
         off
-        (let [s (nth steps i)]
+        (let [p (aget probes i)]
           (recur (inc i)
-                 (if (integer? s)
-                   (nth-field r off (long s))
-                   (find-field r off ^bytes s))))))))
+                 (if (nil? p)
+                   (nth-field r off (aget idxs i))
+                   (find-field r off ^bytes p))))))))
 
 (def ^:private max-copy-bytes
   "Rows at or below this are copied into a reused heap buffer; larger ones are
@@ -1410,14 +1433,22 @@
    holding a single long-lived read transaction pins LMDB's freelist, so GC's
    freed pages are never reused and the map grows exactly when collection was
    supposed to stop it. A fold is not exempt from that just because it is fast."
-  [env {:keys [^bytes start ^bytes end limit reverse? key-pred]} step acc0]
-  (let [limit (long limit)]
+  [env {:keys [^bytes start ^bytes end limit reverse? key-pred need-key?]} step acc0]
+  (let [limit (long limit)
+        ;; A predicate is handed the decoded key, so it forces the copy too.
+        need-key? (boolean (or need-key? key-pred))]
     (n/with-read-txn [txn env]
       (n/with-cursor [cur txn]
         (n/with-cursor-scope [ar kv dv]
-          (loop [acc acc0, n 0, first? true, last-key nil]
+          (loop [acc acc0, n 0, first? true]
             (if (>= n limit)
-              [acc n last-key false]
+              ;; THE RESUME KEY IS READ HERE, once, rather than threaded through
+              ;; the loop. This exit does not advance the cursor -- the test is
+              ;; at the top and the advance is at the bottom -- so `kv` still
+              ;; holds the last row consumed. Every OTHER exit reports the range
+              ;; exhausted, and an exhausted range is never resumed, so no other
+              ;; path needs a key at all.
+              [acc n (when (pos? n) (n/read-mdb-val kv)) false]
               (let [[op seek]
                     (cond
                       (and first? reverse?) (if end [n/MDB_SET_RANGE end] [n/MDB_LAST nil])
@@ -1435,24 +1466,37 @@
                               (n/cursor-get! cur ar kv dv n/MDB_LAST nil))
                             found)]
                 (if-not found
-                  [acc n last-key true]
-                  (let [kb (n/read-mdb-val kv)
+                  [acc n nil true]
+                  ;; THE BOUND IS TESTED AGAINST THE MAPPING when the key is not
+                  ;; wanted anyway. It runs on every row and usually decides on
+                  ;; the first byte, so allocating a key array for it alone was
+                  ;; the one per-row allocation left -- and it was avoidable.
+                  ;;
+                  ;; When the key IS wanted, copy first and compare the array:
+                  ;; reading the mapping a byte at a time is slower than reading
+                  ;; an array a byte at a time, so doing both costs more than
+                  ;; either. Measured the wrong way round first -- the
+                  ;; segment-always version regressed the with-keys fold from
+                  ;; 0.247 to 0.372 us/row while improving the without-keys one.
+                  (let [kb (when need-key? (n/read-mdb-val kv))
                         out? (if reverse?
-                               (and start (< (n/ubcmp kb start) 0))
-                               (and end (>= (n/ubcmp kb end) 0)))]
+                               (and start (neg? (if kb (n/ubcmp kb start)
+                                                    (n/ubcmp-mdb-val kv start))))
+                               (and end (not (neg? (if kb (n/ubcmp kb end)
+                                                       (n/ubcmp-mdb-val kv end))))))]
                     (cond
-                      out? [acc n last-key true]
-                      ;; A rejected key costs a key copy and nothing else, and
+                      out? [acc n nil true]
+                      ;; A rejected key costs the key copy and nothing else, and
                       ;; does NOT count toward the chunk limit -- otherwise a
                       ;; selective predicate would return short chunks and the
                       ;; stitching above would read them as the end of the range.
                       (and key-pred (not (key-pred kb)))
-                      (recur acc n false last-key)
+                      (recur acc n false)
                       :else
                       (let [r (step acc kb dv ar)]
                         (if (reduced? r)
-                          [@r n kb true]
-                          (recur r (inc n) false kb))))))))))))))
+                          [@r n nil true]
+                          (recur r (inc n) false))))))))))))))
 
 (defn fold
   "Reduce one projected field over a key range. The fast path for aggregation.
@@ -1471,13 +1515,13 @@
    WHY THIS IS NOT `(reduce f init (project ...))`. A Range yields
    `[user-key projected]` pairs, and building them is most of what a projection
    costs -- a decoded key, a boxed value and a pair vector per row, none of
-   which an aggregate keeps. Measured over 20k 124-byte rows: 0.792 us/row into
-   a vector, 0.473 reducing the same Range, 0.148 through this. SQLite's JSONB
-   answers the same query at about 0.100 and LMDB's own cursor floor is 0.034.
+   which an aggregate keeps. Measured over 20k 124-byte rows in one run: 0.486
+   us/row into a vector, 0.430 reducing the same Range, 0.187 through this.
+   SQLite's JSONB answers the same query at about 0.100.
 
-   The rest of the difference is not the codec. See the section comment above:
-   the konserve envelope costs a second lookup per row, and a fold over a bare
-   value beats SQLite outright.
+   See the section comment above for where the rest goes. It is not the codec:
+   it is the user key, which is why `:keys? false` exists, and the konserve
+   envelope, which costs a second lookup on every row.
 
    REQUIRES A NAVIGABLE STORE, for the reason `project` does: stringref blobs
    cannot be navigated at all, since a cursor holds an offset and cannot
@@ -1513,48 +1557,58 @@
        (reduce (fn [acc [k v]] (if keys? (f acc k v) (f acc v)))
                init
                (project store (dissoc spec :keys?) path not-found))
-       (let [kf (:key-format store)
-             opts (assoc (boring-opts store) :stringref false)
+       (let [opts (assoc (boring-opts store) :stringref false)
              ;; PROBES ENCODED ONCE, not once per row. This is what a compiled
              ;; access path is: the shape of the query is known before the scan
              ;; starts, so the only per-row work is comparing bytes.
-             steps (mapv (fn [k] (if (integer? k) (long k) (boring/encode k opts)))
-                         (into [:value] path))
+             ;; See `walk-path` for why the two step kinds live in separate
+             ;; arrays rather than one of mixed type.
+             full (into [:value] path)
+             probes (object-array (map #(when-not (integer? %) (boring/encode % opts)) full))
+             idxs (long-array (map #(if (integer? %) (long %) 0) full))
              [start end] (range-bounds spec)
              end (or end reserved-lower-bound)
+             ;; `store-key->user-key` directly rather than `decode-key`, which
+             ;; branches on the key format per call. `assert-ordered!` above has
+             ;; already refused a v1 store, so the branch has one answer.
              key-pred (when-let [kp (:key-pred spec)]
-                        (fn [kb] (kp (decode-key kf kb))))
+                        (fn [kb] (kp (kk/store-key->user-key kb))))
              chunk (:chunk-size spec default-chunk-size)
              reverse? (boolean (:reverse? spec))
              ;; ONE Reader and ONE buffer for the whole fold, rebound per row.
+             ;; The buffer is FIXED at the copy threshold and never grows: a row
+             ;; too large for it is one that should be navigated in place
+             ;; anyway, so growth would only ever produce a buffer the next
+             ;; branch declines to use. That removes the volatile, its two
+             ;; derefs per row, and the capacity check.
              r (Reader. (byte-array 0))
-             buf (volatile! (byte-array 1024))
+             buf (byte-array max-copy-bytes)
              ;; `reset(byte[], int)` rather than `reset(byte[])`. The buffer
              ;; outlives the row in it, and without a length the reader's limit
              ;; stays at the BUFFER'S capacity -- so a truncated row is checked
              ;; against bytes the previous row left behind and decodes to a
              ;; plausible wrong value instead of raising. boring grew the
              ;; overload for this; see its Reader.reset(byte[], int).
-             bind! (fn [dv ar ^long size]
-                     (if (<= size max-copy-bytes)
-                       (do (when (> size (alength ^bytes @buf))
-                             (vreset! buf (byte-array (max size (* 2 (alength ^bytes @buf))))))
-                           (.reset r ^bytes @buf (int (n/copy-mdb-val! dv @buf))))
-                       (.reset r ^ByteSource
-                               (SegmentSource. (second (n/read-mdb-val-segment dv ar))))))
-             step (fn [acc kb dv ar]
-                    (let [size (n/mdb-val-size dv)
+             read-row (fn [dv ar]
+                        (let [size (n/mdb-val-size dv)]
                           ;; An ABSENT field is `not-found`, not an error: a
                           ;; scan over heterogeneous documents is the normal
-                          ;; case. A zero-length value is a versioned
-                          ;; tombstone, which this path never sees, or a
-                          ;; corrupt row -- absent either way.
-                          v (if-not (pos? size)
-                              not-found
-                              (do (bind! dv ar size)
-                                  (let [off (walk-path r steps)]
-                                    (if (neg? off) not-found (.readFrom r off)))))]
-                      (if keys? (f acc (decode-key kf kb) v) (f acc v))))]
+                          ;; case. A zero-length value is a versioned tombstone,
+                          ;; which this path never sees, or a corrupt row --
+                          ;; absent either way.
+                          (if-not (pos? size)
+                            not-found
+                            (do (if (<= size max-copy-bytes)
+                                  (.reset r buf (int (n/copy-mdb-val! dv buf)))
+                                  (.reset r ^ByteSource
+                                          (SegmentSource. (second (n/read-mdb-val-segment dv ar)))))
+                                (let [off (walk-path r probes idxs)]
+                                  (if (neg? off) not-found (.readFrom r off)))))))
+             ;; Two step functions rather than one branching on `keys?` per row.
+             step (if keys?
+                    (fn [acc kb dv ar]
+                      (f acc (kk/store-key->user-key kb) (read-row dv ar)))
+                    (fn [acc _kb dv ar] (f acc (read-row dv ar))))]
          (loop [s start, e end, acc init, remaining (or (:limit spec) Long/MAX_VALUE)]
            (if-not (pos? (long remaining))
              acc
@@ -1562,7 +1616,8 @@
                    [acc' n last-key done?]
                    (fold-chunk (:env store)
                                {:start s :end e :limit lim
-                                :reverse? reverse? :key-pred key-pred}
+                                :reverse? reverse? :key-pred key-pred
+                                :need-key? keys?}
                                step acc)]
                (if (or done? (< (long n) lim))
                  acc'
