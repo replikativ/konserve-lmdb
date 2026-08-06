@@ -815,8 +815,14 @@
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
                  (reduce (fn [acc key]
-                           (if-let [data-bytes (n/lmdb-get env (encode-key key-format key))]
-                             (assoc acc key (:value (store-decode this data-bytes)))
+                           ;; `current-value-bytes`, NOT the mode-A key. In a
+                           ;; versioned store an entry lives at
+                           ;; `versioned-key(k, seq)` and the mode-A key never
+                           ;; exists, so reading it directly returned NOTHING
+                           ;; for every key `k/assoc` had written -- silently,
+                           ;; as absence rather than as an error.
+                           (if-let [data-bytes (current-value-bytes this key)]
+                             (assoc acc key (store-decode-value this data-bytes))
                              acc))
                          {}
                          keys))))
@@ -824,36 +830,65 @@
   (-multi-assoc [this kvs meta-up-fn opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (let [kv-pairs (mapv (fn [[key val]]
-                                        (let [key-bytes (encode-key key-format key)
-                                              old-data (when-let [bs (n/lmdb-get env key-bytes)]
-                                                         (store-decode this bs))
-                                              old-meta (:meta old-data)
-                                              ;; meta-up-fn is konserve.utils/meta-update which takes [key type old]
-                                              ;; type should be :edn (keyword), not actual Class
-                                              new-meta (if meta-up-fn
-                                                         (meta-up-fn key :edn old-meta)
-                                                         old-meta)]
-                                          [key-bytes (store-encode-entry this new-meta val)]))
-                                      kvs)]
-                   (n/lmdb-multi-put env kv-pairs)
+                 ;; ONE WRITE TRANSACTION for the whole batch, which is what
+                 ;; makes this multi-assoc rather than a loop of assocs -- and
+                 ;; in versioned mode it is also where the sequences come from,
+                 ;; since `next-sequence!` must be allocated under the single
+                 ;; writer that is about to use it.
+                 ;;
+                 ;; This used to write the MODE-A key unconditionally. In a
+                 ;; versioned store that entry sorts below every version -- it
+                 ;; is version negative-infinity -- so the write left no
+                 ;; version behind, was shadowed by any later `k/assoc`, and
+                 ;; `k/get` only appeared to work because there was nothing
+                 ;; newer to find.
+                 (let [blobs (mapv (fn [[key val]]
+                                     (let [old-meta (when-let [bs (current-value-bytes this key)]
+                                                      (store-decode-meta this bs (nav-ctx this)))
+                                           new-meta (if meta-up-fn
+                                                      ;; konserve.utils/meta-update,
+                                                      ;; which takes [key type old]
+                                                      (meta-up-fn key :edn old-meta)
+                                                      old-meta)]
+                                       [key (store-encode-entry this new-meta val)]))
+                                   kvs)]
+                   (n/with-write-txn [txn env]
+                     (doseq [[key blob] blobs]
+                       (n/put-in-txn txn
+                                     (if versioned?
+                                       (kk/versioned-key key (next-sequence! txn))
+                                       (encode-key key-format key))
+                                     blob)))
                    (into {} (map (fn [[k _]] [k true]) kvs))))))
 
-  (-multi-dissoc [_ keys opts]
+  (-multi-dissoc [this keys opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (let [key-bytes-vec (mapv #(encode-key key-format %) keys)
-                       results (n/lmdb-multi-del env key-bytes-vec)]
-                   ;; Maps back BY BYTE-ARRAY IDENTITY: `results` is keyed by the
-                   ;; very arrays passed in, and byte arrays have identity
-                   ;; equality, so this lookup only works while `encode-key`
-                   ;; returns a fresh array per call and those same arrays come
-                   ;; back. Both encoders do today. An encoder that cached or
-                   ;; copied would silently return false for every key here, so
-                   ;; index positionally rather than trusting the round trip.
-                   (into {} (map-indexed (fn [i key]
-                                           [key (clojure.core/get results (nth key-bytes-vec i) false)])
-                                         keys))))))
+                 (if versioned?
+                   ;; A VERSIONED DELETE IS AN APPEND. This used to call
+                   ;; `lmdb-multi-del` on the mode-A key, which does not exist
+                   ;; in a versioned store -- so the delete removed nothing,
+                   ;; reported false, and the key stayed readable. Data the
+                   ;; caller believed was gone. konserve's GC sweep is
+                   ;; `k/keys` then `multi-dissoc`, so this was the whole of
+                   ;; GC failing quietly on a versioned store.
+                   (let [present (mapv #(some? (current-value-bytes this %)) keys)]
+                     (n/with-write-txn [txn env]
+                       (doseq [key keys]
+                         (v/delete! txn key (next-sequence! txn))))
+                     (zipmap keys present))
+                   (let [key-bytes-vec (mapv #(encode-key key-format %) keys)
+                         results (n/lmdb-multi-del env key-bytes-vec)]
+                     ;; Maps back BY BYTE-ARRAY IDENTITY: `results` is keyed by
+                     ;; the very arrays passed in, and byte arrays have identity
+                     ;; equality, so this lookup only works while `encode-key`
+                     ;; returns a fresh array per call and those same arrays come
+                     ;; back. Both encoders do today. An encoder that cached or
+                     ;; copied would silently return false for every key here, so
+                     ;; index positionally rather than trusting the round trip.
+                     (into {} (map-indexed (fn [i key]
+                                             [key (clojure.core/get results (nth key-bytes-vec i) false)])
+                                           keys)))))))
 
   p/PKeyIterable
   (-keys [this opts]
@@ -924,9 +959,13 @@
   (-bget [this key locked-cb opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (when-let [data-bytes (n/lmdb-get env (encode-key key-format key))]
-                   (let [data (store-decode this data-bytes)
-                         value (:value data)]
+                 ;; `current-value-bytes`, so a versioned store reads its
+                 ;; newest version. Reading the mode-A key directly meant every
+                 ;; `bassoc` in a versioned store was unreadable by `bget` --
+                 ;; `-bassoc` already wrote versioned keys, so the two halves
+                 ;; of the binary API did not agree on where a value lives.
+                 (when-let [data-bytes (current-value-bytes this key)]
+                   (let [value (store-decode-value this data-bytes)]
                      (when (bytes? value)
                        (locked-cb {:input-stream (java.io.ByteArrayInputStream. ^bytes value)
                                    :size (alength ^bytes value)})))))))

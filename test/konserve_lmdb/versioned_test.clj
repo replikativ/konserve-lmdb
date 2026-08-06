@@ -561,3 +561,60 @@
                 "readers must terminate -- a crash takes down the JVM, a closed
                  env raises an ordinary exception"))
           (finally (delete-dir (File. path))))))))
+
+;;; The protocol ops that forgot which mode they were in
+
+(deftest multi-key-ops-address-versioned-keys
+  (testing "a versioned entry lives at `versioned-key(k, seq)` and the mode-A
+            key NEVER EXISTS, so an op that encodes the plain store key reads
+            and writes a slot nothing else uses. `-multi-get`, `-multi-assoc`,
+            `-multi-dissoc` and `-bget` all did, while `-get`, `-assoc-in`,
+            `-dissoc` and `-bassoc` did not -- so the two halves of the store
+            disagreed about where a value lives, silently."
+    (with-vstore [store]
+      (k/assoc store :a 1 {:sync? true})
+      (testing "multi-get must see what assoc wrote"
+        (is (= {:a 1} (k/multi-get store [:a] {:sync? true}))
+            "returned {} before: it read a key assoc never wrote"))
+      (testing "multi-assoc must leave a VERSION, not a mode-A entry"
+        (k/multi-assoc store {:m1 10 :m2 20} {:sync? true})
+        (is (= 10 (k/get store :m1 nil {:sync? true})))
+        (is (= {:m1 10 :m2 20} (k/multi-get store [:m1 :m2] {:sync? true})))
+        (is (= 1 (count (v/history (:env store) :m1)))
+            "one version, at a versioned key")
+        (k/assoc store :m1 11 {:sync? true})
+        (is (= 11 (k/get store :m1 nil {:sync? true}))
+            "and a later write supersedes it rather than being shadowed by it")
+        (is (= 2 (count (v/history (:env store) :m1)))))
+      (testing "multi-dissoc must tombstone"
+        (k/assoc store :d 1 {:sync? true})
+        (is (= {:d true} (k/multi-dissoc store [:d] {:sync? true})))
+        (is (nil? (k/get store :d nil {:sync? true}))
+            "the value was still readable before: the delete removed nothing")
+        (is (false? (k/exists? store :d {:sync? true})))
+        (is (not (contains? (set (map :key (k/keys store {:sync? true}))) :d))
+            "and it is gone from the listing too"))
+      (testing "multi-dissoc reports whether the key was there"
+        (is (= {:never false} (k/multi-dissoc store [:never] {:sync? true}))))
+      (testing "bget must read what bassoc wrote"
+        (k/bassoc store :b (.getBytes "hello" "UTF-8") {:sync? true})
+        (is (= "hello" (k/bget store :b
+                               (fn [{:keys [input-stream]}]
+                                 (when input-stream (slurp input-stream)))
+                               {:sync? true}))
+            "returned nil before: -bassoc wrote a versioned key and -bget read
+             the mode-A one")))))
+
+(deftest gc-sweep-actually-deletes-on-a-versioned-store
+  (testing "konserve's GC sweep is `k/keys` then `multi-dissoc`. With
+            multi-dissoc deleting nothing on a versioned store, GC ran, reported
+            success, and left every entry in place."
+    (with-vstore [store]
+      (doseq [i (range 10)] (k/assoc store [:u i] {:n i} {:sync? true}))
+      (is (= 10 (count (k/keys store {:sync? true}))))
+      (k/multi-dissoc store (mapv (fn [i] [:u i]) (range 10)) {:sync? true})
+      (is (= [] (map :key (k/keys store {:sync? true})))
+          "every key gone from the listing")
+      (doseq [i (range 10)]
+        (is (nil? (k/get store [:u i] nil {:sync? true}))
+            (str "and unreadable at " i))))))
