@@ -250,3 +250,33 @@
 (deftest rejects-corrupt
   (is (thrown? clojure.lang.ExceptionInfo (kk/decode (byte-array [0x7F]))))
   (is (thrown? clojure.lang.ExceptionInfo (kk/decode (byte-array [kk/tag-string 0x61])))))
+
+;;; The decoder's tableswitch
+
+(deftest tags-are-contiguous-from-0x21
+  (testing "`decode-at*` dispatches on LITERAL tag bytes, because `case` needs
+            compile-time constants and a `^:const` var is inlined by the
+            analyzer -- too late for it. That duplicates the tag table inside
+            the decoder, so pin the table here: this is the test that fails if
+            a tag is ever renumbered and the decoder's `case` is not updated
+            with it."
+    (is (= [0x21 0x22 0x23 0x24 0x25 0x26 0x27 0x28 0x29 0x2A]
+           [kk/tag-nil kk/tag-false kk/tag-true kk/tag-long kk/tag-double
+            kk/tag-string kk/tag-keyword kk/tag-symbol kk/tag-uuid
+            kk/tag-vector])
+        "contiguous from 0x21, which is also what makes the dispatch a
+         tableswitch rather than a chain of comparisons")))
+
+(deftest nul-strings-do-not-shift-what-follows-them
+  (testing "`read-escaped` now SCANS for the terminator and builds the string
+            from the byte range in one go, taking the unescaping path only when
+            a literal NUL is actually present. `round-trip-embedded-nul` above
+            covers the string itself; what it cannot catch is the POSITION
+            handed back, because a lone string has nothing after it. Get the
+            escape width wrong and every later tuple component shifts -- which
+            decodes to a plausible wrong key rather than erroring."
+    (let [nul (str (char 0))]
+      (doseq [s ["" nul (str "a" nul) (str nul "a") (str "a" nul "b")
+                 (str nul nul) (str nul "a" nul "b" nul)]]
+        (is (= ["x" s 7 :end] (kk/store-key->user-key (kk/store-key ["x" s 7 :end])))
+            (str "components after " (pr-str s) " must still decode"))))))

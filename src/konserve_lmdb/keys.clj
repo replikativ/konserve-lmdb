@@ -48,6 +48,7 @@
      before it by compareTo. Codepoint order is the one this encoding provides.
    * NaN has no meaningful position and is rejected rather than given one."
   (:import [java.io ByteArrayOutputStream]
+           [java.nio.charset StandardCharsets]
            [java.util UUID]))
 
 (set! *warn-on-reflection* true)
@@ -84,7 +85,7 @@
    Self-delimiting AND order-preserving. Unambiguous because 0xFF never occurs
    in valid UTF-8, so the escape is unreachable by accident."
   [^ByteArrayOutputStream out ^String s]
-  (let [bs (.getBytes s "UTF-8")]
+  (let [bs (.getBytes s StandardCharsets/UTF_8)]
     (dotimes [i (alength bs)]
       (let [b (bit-and (aget bs i) 0xff)]
         (.write out b)
@@ -161,71 +162,112 @@
 
 ;;; Decoding
 
+;;; THE POSITION IS PASSED IN A MUTABLE CELL, not returned.
+;;;
+;;; The obvious shape for a recursive-descent decoder is `[value next-index]`
+;;; per step, and that is what this was. It allocates a two-element vector for
+;;; EVERY element of every key, which shows up nowhere in a point read and
+;;; everywhere in a scan: decoding one `["u" 7]` was measured at 0.107 us
+;;; against about 0.19 us for the entire rest of a `fold` row -- the cursor
+;;; step, the row copy out of the mapping and both field lookups combined.
+;;;
+;;; So the callee writes its end position into `pos` (a one-element long[]
+;;; allocated once per key) and returns only the value. Uglier, and worth it
+;;; only because this is the innermost loop of every ordered read.
+
 (defn- read-escaped
-  "Read an escaped string starting at `i`. Returns [string next-index]."
-  [^bytes bs ^long i]
-  (let [out (ByteArrayOutputStream. 16)
-        n (alength bs)]
-    (loop [i i]
-      (when (>= i n)
-        (throw (ex-info "Truncated key: unterminated string" {:type :konserve-lmdb/bad-key})))
-      (let [b (bit-and (aget bs i) 0xff)]
-        (cond
-          (not (zero? b))                        (do (.write out b) (recur (inc i)))
-          ;; 0x00 followed by 0xFF is a literal NUL; otherwise it terminates.
-          (and (< (inc i) n)
-               (= escape (bit-and (aget bs (inc i)) 0xff)))
-          (do (.write out 0) (recur (+ i 2)))
-          :else [(String. (.toByteArray out) "UTF-8") (inc i)])))))
-
-(defn- read-u64 ^long [^bytes bs ^long i]
-  (loop [j 0 acc 0]
-    (if (= j 8)
-      acc
-      (recur (inc j) (bit-or (bit-shift-left acc 8) (bit-and (aget bs (+ i j)) 0xff))))))
-
-(declare decode-at)
-
-(defn- decode-seq [^bytes bs ^long i]
+  "Read an escaped string at `i`, leaving the next index in `pos`."
+  ^String [^bytes bs ^long i ^longs pos]
   (let [n (alength bs)]
-    (loop [i i acc []]
+    ;; SCAN FIRST, then build once. A string containing a literal NUL is the
+    ;; rare case; every other string can be constructed straight from the byte
+    ;; range, with no ByteArrayOutputStream to grow and no toByteArray copy.
+    (loop [j i escaped? false]
+      (when (>= j n)
+        (throw (ex-info "Truncated key: unterminated string" {:type :konserve-lmdb/bad-key})))
+      (let [b (bit-and (aget bs j) 0xff)]
+        (cond
+          (not (zero? b)) (recur (inc j) escaped?)
+          ;; 0x00 followed by 0xFF is a literal NUL; otherwise it terminates.
+          (and (< (inc j) n) (= escape (bit-and (aget bs (inc j)) 0xff)))
+          (recur (+ j 2) true)
+          :else
+          (do
+            (aset pos 0 (inc j))
+            (if-not escaped?
+              (String. bs (int i) (int (- j i)) StandardCharsets/UTF_8)
+              (let [out (ByteArrayOutputStream. (- j i))]
+                (loop [k i]
+                  (if (>= k j)
+                    (String. (.toByteArray out) StandardCharsets/UTF_8)
+                    (let [c (bit-and (aget bs k) 0xff)]
+                      (if (zero? c)
+                        (do (.write out 0) (recur (+ k 2)))
+                        (do (.write out c) (recur (inc k)))))))))))))))
+
+(defn- read-u64
+  "Eight big-endian bytes as a long. Unrolled: the loop it replaces was the
+   whole cost of decoding an integer key component."
+  ^long [^bytes bs ^long i]
+  (bit-or (bit-shift-left (long (bit-and (aget bs i) 0xff)) 56)
+          (bit-shift-left (long (bit-and (aget bs (+ i 1)) 0xff)) 48)
+          (bit-shift-left (long (bit-and (aget bs (+ i 2)) 0xff)) 40)
+          (bit-shift-left (long (bit-and (aget bs (+ i 3)) 0xff)) 32)
+          (bit-shift-left (long (bit-and (aget bs (+ i 4)) 0xff)) 24)
+          (bit-shift-left (long (bit-and (aget bs (+ i 5)) 0xff)) 16)
+          (bit-shift-left (long (bit-and (aget bs (+ i 6)) 0xff)) 8)
+          (long (bit-and (aget bs (+ i 7)) 0xff))))
+
+(declare decode-at*)
+
+(defn- decode-seq* [^bytes bs ^long i ^longs pos]
+  (let [n (alength bs)]
+    (loop [i i acc (transient [])]
       (when (>= i n)
         (throw (ex-info "Truncated key: unterminated tuple" {:type :konserve-lmdb/bad-key})))
       (if (= terminator (bit-and (aget bs i) 0xff))
-        [acc (inc i)]
-        (let [[v i'] (decode-at bs i)]
-          (recur (long i') (conj acc v)))))))
+        (do (aset pos 0 (inc i)) (persistent! acc))
+        (let [v (decode-at* bs i pos)]
+          (recur (aget pos 0) (conj! acc v)))))))
 
-(defn- decode-at
-  "Decode one value starting at `i`. Returns [value next-index]."
-  [^bytes bs ^long i]
+(defn- decode-at*
+  "Decode one value at `i`, leaving the next index in `pos`.
+
+   `case` over LITERAL tag bytes rather than `condp =` over the named
+   constants. The tags are contiguous (0x21-0x2A), so this compiles to a
+   tableswitch instead of ten sequential comparisons -- but `case` needs
+   compile-time literals and `^:const` vars are inlined by the analyzer, too
+   late for it. `tags-and-literals-agree` in the key tests pins the two
+   together so the duplication cannot drift."
+  [^bytes bs ^long i ^longs pos]
   (let [tag (bit-and (aget bs i) 0xff)
         i (inc i)]
-    (condp = tag
-      tag-nil     [nil i]
-      tag-true    [true i]
-      tag-false   [false i]
-      tag-long    [(ordered-long (read-u64 bs i)) (+ i 8)]
-      tag-double  [(let [x (read-u64 bs i)]
-                     ;; inverse of ordered-double: sign bit set means it was a
-                     ;; positive whose sign we flipped; clear means fully inverted
-                     (Double/longBitsToDouble
-                      (if (neg? x) (bit-xor x Long/MIN_VALUE) (bit-not x))))
-                   (+ i 8)]
-      tag-string  (read-escaped bs i)
-      tag-keyword (let [[s i'] (read-escaped bs i)] [(keyword s) i'])
-      tag-symbol  (let [[s i'] (read-escaped bs i)] [(symbol s) i'])
-      tag-uuid    [(UUID. (ordered-long (read-u64 bs i))
-                          (ordered-long (read-u64 bs (+ i 8))))
-                   (+ i 16)]
-      tag-vector  (decode-seq bs i)
-      (throw (ex-info (str "Unknown key tag 0x" (Integer/toHexString tag))
+    (case tag
+      0x21 (do (aset pos 0 i) nil)                             ; tag-nil
+      0x23 (do (aset pos 0 i) true)                            ; tag-true
+      0x22 (do (aset pos 0 i) false)                           ; tag-false
+      0x24 (do (aset pos 0 (+ i 8))                            ; tag-long
+               (ordered-long (read-u64 bs i)))
+      0x25 (do (aset pos 0 (+ i 8))                            ; tag-double
+               ;; inverse of ordered-double: sign bit set means it was a
+               ;; positive whose sign we flipped; clear means fully inverted
+               (let [x (read-u64 bs i)]
+                 (Double/longBitsToDouble
+                  (if (neg? x) (bit-xor x Long/MIN_VALUE) (bit-not x)))))
+      0x26 (read-escaped bs i pos)                             ; tag-string
+      0x27 (keyword (read-escaped bs i pos))                   ; tag-keyword
+      0x28 (symbol (read-escaped bs i pos))                    ; tag-symbol
+      0x29 (do (aset pos 0 (+ i 16))                           ; tag-uuid
+               (UUID. (ordered-long (read-u64 bs i))
+                      (ordered-long (read-u64 bs (+ i 8)))))
+      0x2A (decode-seq* bs i pos)                              ; tag-vector
+      (throw (ex-info (str "Unknown key tag 0x" (Integer/toHexString (int tag)))
                       {:type :konserve-lmdb/bad-key :tag tag})))))
 
 (defn decode
   "Inverse of `encode`."
   [^bytes bs]
-  (first (decode-at bs 0)))
+  (decode-at* bs 0 (long-array 1)))
 
 ;;; Store keys: the tuple wrapper and the optional version slot
 
@@ -343,9 +385,14 @@
               out))))
 
 (defn store-key->user-key
-  "Recover the user key from a store key, ignoring any version slot."
+  "Recover the user key from a store key, ignoring any version slot.
+
+   THE HOT PATH OF EVERY ORDERED READ. `scan`, `scan-keys`, `project`, `fold`
+   and `-keys` all call it once per row, and a `:key-pred` calls it once per row
+   whether or not the row is selected. It is why the decoder above passes its
+   position in a cell instead of returning it."
   [^bytes bs]
-  (first (decode-at bs 1)))
+  (decode-at* bs 1 (long-array 1)))
 
 (defn versioned?
   "Does this store key carry a version slot? `prefix` is `k`'s group prefix."
