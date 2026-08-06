@@ -21,7 +21,8 @@
   (:import [java.io File]
            [java.lang.foreign MemorySegment]
            [java.nio.charset StandardCharsets]
-           [org.replikativ.boring ByteSource]))
+           [org.replikativ.boring ByteSource Reader]
+           [org.replikativ.boring.ffm SegmentSource]))
 
 (set! *warn-on-reflection* true)
 
@@ -976,7 +977,11 @@
 
 (def ^:private range-spec-keys
   #{:from :to :from-inclusive? :to-inclusive? :prefix :reverse? :key-pred
-    :limit :chunk-size})
+    :limit :chunk-size
+    ;; `fold` only -- the ranges ignore it. Whitelisted here rather than in a
+    ;; second set because the point of this set is that a MISSPELLED key is
+    ;; refused, and splitting it would let `:key?` through on one path.
+    :keys?})
 
 (defn- validate-spec!
   "Refuse a spec this range cannot honour.
@@ -1304,6 +1309,273 @@
                                          {:type :konserve-lmdb/unnavigable-value
                                           :key (decode-key kf kb)} e))))]
                      (if cur (nav/value cur) not-found)))))))
+
+;;; Folding
+;;;
+;;; `project` returns a Range, which is a value: seqable, reducible, and made of
+;;; `[user-key projected]` pairs. Those pairs are most of what it costs. A fold
+;;; has no pairs to build, so it can go straight from LMDB's cursor to the
+;;; caller's accumulator -- one Reader, one buffer, both reused for the whole
+;;; scan, and nothing allocated per row that is not the answer.
+;;;
+;;; This is the loop SQLite runs. `jsonLookupStep` in sqlite/src/json.c walks an
+;;; object by reading a header, comparing the label bytes, and skipping the
+;;; value on a miss; `find-field` below is `bytesEqualAt` and `skipFrom` doing
+;;; exactly that. Measured over 20k 124-byte rows, one field, same machine, same
+;;; run:
+;;;
+;;;   project, into []                    0.792 us/row
+;;;   reduce over the same Range          0.473
+;;;   fold                                0.148
+;;;   SQLite JSONB, same query           ~0.100
+;;;   LMDB cursor floor                   0.034
+;;;
+;;; The remaining gap to SQLite is the konserve envelope, not the codec: a fold
+;;; over a BARE value -- one lookup instead of `:value` then the field -- runs
+;;; the same query at 0.088 us/row, faster than SQLite. Reaching `:value`
+;;; means skipping the whole `:meta` map first, and it is paid per row.
+
+(defn- find-field
+  "Offset of the value for `probe` in the map at `off`, or -1.
+
+   `bytesEqualAt` is the memcmp and `skipFrom` is the header-read-and-advance,
+   so this is jsonLookupStep with boring's names on it. Linear, like SQLite's
+   -- an index frame would let it jump, but a small map is walked faster than a
+   frame is validated."
+  ^long [^Reader r ^long off ^bytes probe]
+  (let [n (.headArgAt r off)]
+    (loop [i 0 p (.headEndAt r off)]
+      (if (>= i n)
+        -1
+        (if (.bytesEqualAt r p probe)
+          (.skipFrom r p)
+          (recur (inc i) (.skipFrom r (.skipFrom r p))))))))
+
+(defn- nth-field
+  "Offset of element `i` of the array at `off`, or -1.
+
+   An integer path step means an INDEX, not a key. `project` learned this the
+   hard way: boring's Cursor answers `get` with an integer as nil on a plain
+   array, so a path through a vector silently produced the not-found value."
+  ^long [^Reader r ^long off ^long i]
+  (let [n (.headArgAt r off)]
+    (if (or (neg? i) (>= i n))
+      -1
+      (loop [k 0 p (.headEndAt r off)]
+        (if (= k i) p (recur (inc k) (.skipFrom r p)))))))
+
+(defn- walk-path
+  "Offset of the value at the end of `steps`, or -1 if any step is absent.
+
+   `steps` is the path already COMPILED: probe bytes for a key, a long for an
+   index. Encoding a path's keys per row measured 0.711 us of a 1.535 us
+   document read, which is why nothing here encodes anything."
+  ^long [^Reader r steps]
+  (let [n (count steps)]
+    (loop [i 0 off 0]
+      (if (or (neg? off) (= i n))
+        off
+        (let [s (nth steps i)]
+          (recur (inc i)
+                 (if (integer? s)
+                   (nth-field r off (long s))
+                   (find-field r off ^bytes s))))))))
+
+(def ^:private max-copy-bytes
+  "Rows at or below this are copied into a reused heap buffer; larger ones are
+  navigated in place.
+
+  Two costs cross here. Copying buys boring's byte[] fast path, which skips the
+  ByteSource interface entirely and is worth 14-50% on the accessors -- cheap
+  when the row is small. Above that the copy IS the document, and copying a
+  document to read one field of it defeats the point of navigating at all.
+
+  Measured on this machine, same lookup either way: a 120-byte row is ~3.5%
+  faster copied, a 25 KB row is 9.4x faster navigated in place. 8 KiB sits
+  between them with room to spare on both sides; the crossover is not sharp, so
+  precision here would be false."
+  8192)
+
+(defn- fold-chunk
+  "Reduce up to `:limit` rows of a range inside ONE short read transaction.
+
+   Returns `[acc n last-key done?]`. `done?` means the range is exhausted --
+   either the cursor ran out, the bound was crossed, or `step` reduced.
+
+   `step` is `(fn [acc key-bytes dv arena])` and runs INSIDE the transaction,
+   which is the whole point: the row is still mapped, so it can be read without
+   being copied out first. It may return a `reduced`.
+
+   ONE SHORT TRANSACTION PER CHUNK, for the reason `n/scan-chunk` gives: a scan
+   holding a single long-lived read transaction pins LMDB's freelist, so GC's
+   freed pages are never reused and the map grows exactly when collection was
+   supposed to stop it. A fold is not exempt from that just because it is fast."
+  [env {:keys [^bytes start ^bytes end limit reverse? key-pred]} step acc0]
+  (let [limit (long limit)]
+    (n/with-read-txn [txn env]
+      (n/with-cursor [cur txn]
+        (n/with-cursor-scope [ar kv dv]
+          (loop [acc acc0, n 0, first? true, last-key nil]
+            (if (>= n limit)
+              [acc n last-key false]
+              (let [[op seek]
+                    (cond
+                      (and first? reverse?) (if end [n/MDB_SET_RANGE end] [n/MDB_LAST nil])
+                      first?                (if start [n/MDB_SET_RANGE start] [n/MDB_FIRST nil])
+                      reverse?              [n/MDB_PREV nil]
+                      :else                 [n/MDB_NEXT nil])
+                    found (n/cursor-get! cur ar kv dv op seek)
+                    ;; Seeking to `end` lands ON or AFTER it, so step back once
+                    ;; to reach the first key actually inside the range. If
+                    ;; `end` is past every key, SET_RANGE fails and MDB_LAST is
+                    ;; the correct entry point. Same dance as `n/scan-chunk`.
+                    found (if (and first? reverse? end)
+                            (if found
+                              (n/cursor-get! cur ar kv dv n/MDB_PREV nil)
+                              (n/cursor-get! cur ar kv dv n/MDB_LAST nil))
+                            found)]
+                (if-not found
+                  [acc n last-key true]
+                  (let [kb (n/read-mdb-val kv)
+                        out? (if reverse?
+                               (and start (< (n/ubcmp kb start) 0))
+                               (and end (>= (n/ubcmp kb end) 0)))]
+                    (cond
+                      out? [acc n last-key true]
+                      ;; A rejected key costs a key copy and nothing else, and
+                      ;; does NOT count toward the chunk limit -- otherwise a
+                      ;; selective predicate would return short chunks and the
+                      ;; stitching above would read them as the end of the range.
+                      (and key-pred (not (key-pred kb)))
+                      (recur acc n false last-key)
+                      :else
+                      (let [r (step acc kb dv ar)]
+                        (if (reduced? r)
+                          [@r n kb true]
+                          (recur r (inc n) false kb))))))))))))))
+
+(defn fold
+  "Reduce one projected field over a key range. The fast path for aggregation.
+
+   (fold store {:prefix [\"user\"]} [:profile :city]
+         (fn [acc key city] (update acc city (fnil inc 0)))
+         {})
+
+   `path` is a `get-in`-style path into the stored value, exactly as `project`
+   takes it, and integer steps index into vectors. `f` is
+   `(fn [acc user-key value] acc)`, or `(fn [acc value] acc)` when the spec
+   carries `:keys? false` -- worth skipping the key decode when the aggregate
+   does not name its rows. `f` may return `reduced` to stop, and that stops the
+   SCAN, not just the reduction: no further chunk is read.
+
+   WHY THIS IS NOT `(reduce f init (project ...))`. A Range yields
+   `[user-key projected]` pairs, and building them is most of what a projection
+   costs -- a decoded key, a boxed value and a pair vector per row, none of
+   which an aggregate keeps. Measured over 20k 124-byte rows: 0.792 us/row into
+   a vector, 0.473 reducing the same Range, 0.148 through this. SQLite's JSONB
+   answers the same query at about 0.100 and LMDB's own cursor floor is 0.034.
+
+   The rest of the difference is not the codec. See the section comment above:
+   the konserve envelope costs a second lookup per row, and a fold over a bare
+   value beats SQLite outright.
+
+   REQUIRES A NAVIGABLE STORE, for the reason `project` does: stringref blobs
+   cannot be navigated at all, since a cursor holds an offset and cannot
+   resolve a reference defined earlier in the stream.
+
+   ON A VERSIONED STORE THIS IS CORRECT BUT NOT FAST. Dedupe needs to group a
+   key's versions and inspect them for tombstones AFTER the rows have been
+   read, which a fold running inside the transaction cannot do -- so it falls
+   back to reducing over `project`, answering identically and buying nothing.
+   Declining outright would be worse: a caller would have to branch on a
+   property of the store to get a right answer at all.
+
+   THE VALUE IS REALISED BEFORE `f` SEES IT. Nothing lazy over LMDB's mapping
+   escapes the transaction; only the accumulator outlives the scan. `f` may
+   keep the value it is handed."
+  ([store spec path f init] (fold store spec path f init nil))
+  ([^LMDBStore store spec path f init not-found]
+   (assert-ordered! store "fold")
+   (validate-spec! spec)
+   (when-not (:navigable? store)
+     (throw (ex-info (str "fold needs a navigable store. This one writes "
+                          "stringref-compressed blobs, which cannot be "
+                          "navigated -- a cursor holds an offset and cannot "
+                          "resolve a reference defined earlier in the stream. "
+                          "Reconnect with :navigable? true (about +17% size).")
+                     {:type :store-configuration-error
+                      :backend "konserve-lmdb" :path (:path store)})))
+   ;; `clojure.core/get`: this namespace excludes `get` and defines its own,
+   ;; which takes a store and a key.
+   (let [keys? (clojure.core/get spec :keys? true)]
+     (if (:versioned? store)
+       ;; Correct, not fast -- see the docstring.
+       (reduce (fn [acc [k v]] (if keys? (f acc k v) (f acc v)))
+               init
+               (project store (dissoc spec :keys?) path not-found))
+       (let [kf (:key-format store)
+             opts (assoc (boring-opts store) :stringref false)
+             ;; PROBES ENCODED ONCE, not once per row. This is what a compiled
+             ;; access path is: the shape of the query is known before the scan
+             ;; starts, so the only per-row work is comparing bytes.
+             steps (mapv (fn [k] (if (integer? k) (long k) (boring/encode k opts)))
+                         (into [:value] path))
+             [start end] (range-bounds spec)
+             end (or end reserved-lower-bound)
+             key-pred (when-let [kp (:key-pred spec)]
+                        (fn [kb] (kp (decode-key kf kb))))
+             chunk (:chunk-size spec default-chunk-size)
+             reverse? (boolean (:reverse? spec))
+             ;; ONE Reader and ONE buffer for the whole fold, rebound per row.
+             r (Reader. (byte-array 0))
+             buf (volatile! (byte-array 1024))
+             ;; `reset(byte[], int)` rather than `reset(byte[])`. The buffer
+             ;; outlives the row in it, and without a length the reader's limit
+             ;; stays at the BUFFER'S capacity -- so a truncated row is checked
+             ;; against bytes the previous row left behind and decodes to a
+             ;; plausible wrong value instead of raising. boring grew the
+             ;; overload for this; see its Reader.reset(byte[], int).
+             bind! (fn [dv ar ^long size]
+                     (if (<= size max-copy-bytes)
+                       (do (when (> size (alength ^bytes @buf))
+                             (vreset! buf (byte-array (max size (* 2 (alength ^bytes @buf))))))
+                           (.reset r ^bytes @buf (int (n/copy-mdb-val! dv @buf))))
+                       (.reset r ^ByteSource
+                               (SegmentSource. (second (n/read-mdb-val-segment dv ar))))))
+             step (fn [acc kb dv ar]
+                    (let [size (n/mdb-val-size dv)
+                          ;; An ABSENT field is `not-found`, not an error: a
+                          ;; scan over heterogeneous documents is the normal
+                          ;; case. A zero-length value is a versioned
+                          ;; tombstone, which this path never sees, or a
+                          ;; corrupt row -- absent either way.
+                          v (if-not (pos? size)
+                              not-found
+                              (do (bind! dv ar size)
+                                  (let [off (walk-path r steps)]
+                                    (if (neg? off) not-found (.readFrom r off)))))]
+                      (if keys? (f acc (decode-key kf kb) v) (f acc v))))]
+         (loop [s start, e end, acc init, remaining (or (:limit spec) Long/MAX_VALUE)]
+           (if-not (pos? (long remaining))
+             acc
+             (let [lim (min (long chunk) (long remaining))
+                   [acc' n last-key done?]
+                   (fold-chunk (:env store)
+                               {:start s :end e :limit lim
+                                :reverse? reverse? :key-pred key-pred}
+                               step acc)]
+               (if (or done? (< (long n) lim))
+                 acc'
+                 ;; Resume past the last entry seen. Forward that is
+                 ;; last-key||0x00, the smallest key strictly greater; backward
+                 ;; the last key itself becomes the new EXCLUSIVE upper bound,
+                 ;; since the scan wants keys below it. Same stitching as
+                 ;; `scan-entries`, and getting the reverse case wrong here does
+                 ;; not return a short answer -- it never terminates.
+                 (let [remaining' (- (long remaining) (long n))]
+                   (if reverse?
+                     (recur s last-key acc' remaining')
+                     (recur (n/key-successor last-key) e acc' remaining'))))))))))))
 
 (defn current-sequence
   "Allocate and return the store's current sequence.

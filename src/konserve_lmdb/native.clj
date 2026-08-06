@@ -236,6 +236,41 @@
                                   (.reinterpret base size))]
          [size seg])))))
 
+(defn mdb-val-size
+  "The length of the value at an MDB_val, without touching its bytes."
+  ^long [mdb-val-seg]
+  (mem/read-long mdb-val-seg 0))
+
+(defn copy-mdb-val!
+  "Copy an MDB_val's bytes into `dst` at offset 0. Returns the length.
+
+   The third option beside `read-mdb-val` (a fresh array per row) and
+   `read-mdb-val-segment` (no copy, but a MemorySegment and a vector per row).
+   A fold over millions of rows wants NEITHER: one buffer, reused, and no
+   allocation at all in the loop. Measured over 20k 124-byte rows, the same
+   lookup either way: 0.342 us/row through a per-row SegmentSource against
+   0.148 through a reused buffer -- and boring's Reader has a byte[] fast path
+   that skips its ByteSource interface entirely, which is most of the rest.
+
+   Refuses rather than truncating when `dst` is too small: a silently short
+   copy would hand the reader a valid prefix of a larger document, which is the
+   shape of bug that decodes successfully into the wrong value. Callers grow
+   the buffer with `mdb-val-size` first."
+  ^long [mdb-val-seg ^bytes dst]
+  (let [size (mem/read-long mdb-val-seg 0)]
+    (if-not (pos? size)
+      0
+      (do
+        (when (> size (alength dst))
+          (throw (ex-info (str "value of " size " bytes does not fit a buffer of "
+                               (alength dst))
+                          {:type :konserve-lmdb/buffer-too-small
+                           :size size :capacity (alength dst)})))
+        (MemorySegment/copy (.reinterpret (MemorySegment/ofAddress (mem/read-long mdb-val-seg 8))
+                                          size)
+                            ValueLayout/JAVA_BYTE 0 dst 0 (int size))
+        size))))
+
 (defn segment->byte-buffer
   "Wrap a MemorySegment as a read-only ByteBuffer. Zero-copy.
    The ByteBuffer shares memory with the segment."
