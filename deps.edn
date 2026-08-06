@@ -9,7 +9,10 @@
         org.suskalo/coffi {:mvn/version "1.0.615"}}
 
  :aliases
- {:dev {:extra-paths ["test" "bench"]
+ {;; Local boring checkout, for exercising changes that are not yet released.
+  :boring-local {:override-deps {org.replikativ/boring {:local/root "../boring"}}}
+
+  :dev {:extra-paths ["test" "bench"]
         :extra-deps {nrepl/nrepl {:mvn/version "1.3.0"}
                      cider/cider-nrepl {:mvn/version "0.50.2"}}
         :jvm-opts ["--enable-native-access=ALL-UNNAMED"

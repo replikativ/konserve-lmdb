@@ -15,6 +15,7 @@
             [konserve-lmdb.versioned :as v]
             [replikativ.logging :as log]
             [boring.core :as boring]
+            [boring.nav :as nav]
             [boring.mmap :as bmm]
             [superv.async :refer [go-try-]])
   (:import [java.io File]
@@ -176,27 +177,62 @@
   scheme rests on it."
   0x0C)
 
-(defn- boring-opts [store]
-  {:registry (or (:registry store) (boring/tag-registry))})
+(defn- boring-opts
+  "Encode/decode options for this store.
+
+  `:trust-index :trusted` skips boring's per-node index validation. That check
+  exists to catch a data section spliced under a foreign footer -- a threat
+  about files of unknown provenance -- and it costs a FULL CONTAINER WALK per
+  node, which is exactly the work an index exists to avoid. Measured in boring:
+  47 us of a node's ~50 us, making an indexed lookup 6.7x SLOWER than an
+  unindexed one on a source read once, which is every read here.
+
+  Trusting it is right for this store specifically: it owns every byte it
+  reads, LMDB checksums its own pages, and a blob arrives from the mapping
+  rather than from a user. With it, an index goes from 6.7x slower to ~20%
+  faster above roughly a thousand entries per container."
+  [store]
+  {:registry (or (:registry store) (boring/tag-registry))
+   :trust-index :trusted})
 
 (defn- encode-boring
-  "boring bytes for `value`, indexed when the store asks.
+  "boring bytes for `value`.
 
-  An index makes a stored blob NAVIGABLE -- `boring.nav` reaches one key
-  without materialising the rest -- which is what lets a scan project a field
-  out of every blob without decoding any of them whole.
+  Three encodings, and the choice is a real one:
 
-  It is not free here the way it is in konserve's filestore, because indexing
-  forces `:stringref false` and LMDB has no compressor to claw that back.
-  Measured on datom-shaped content: +27% raw at 200 records, +25% at 5 000,
-  against +3.7% and -0.7% once zstd is in the stack. The index FRAME itself is
-  +0.9%; the cost is giving up stringref. So this is off by default and worth
-  turning on where the filesystem compresses underneath, or where scanning
-  matters more than footprint."
+  | option                  | wire        | navigable | size |
+  |-------------------------|-------------|-----------|------|
+  | (default)               | stringref   | NO        | 1.00 |
+  | `:navigable? true`      | plain       | yes       | ~1.17 |
+  | `:navigable?` + `:index`| plain+frame | yes, jumps| ~1.18 |
+
+  NAVIGABILITY IS THE EXPENSIVE BIT, NOT THE INDEX. A stringref document cannot
+  be navigated at all -- a cursor holds an offset and cannot resolve a
+  reference defined earlier in the stream -- so projection requires stringref
+  off whether or not an index is added. Measured on a datom-shaped blob:
+  turning stringref off costs +17.1%; the index frame on top adds only +0.9%
+  more, and at 1.4 MB it is +0.1%. The +25% previously attributed to
+  `indexing` was almost entirely the stringref loss.
+
+  What navigability buys is large: reading one field through `boring.nav`
+  against a full decode measured 0.8 us against 19.7 us on an 8 KB blob, and
+  129 us against 4.3 ms on a 1.4 MB one -- the gap widens with size, because
+  decode materialises everything and navigation skips.
+
+  The INDEX is a separate, smaller decision on top: it turns a linear walk
+  within a container into a binary search, which only pays above roughly a
+  thousand entries in that container. Below that it is overhead. See
+  `boring-opts` for why it is viable here at all."
   ^bytes [store value]
-  (if-let [stride (:index store)]
-    (boring/encode-indexed value (assoc (boring-opts store) :index stride))
-    (boring/encode value (boring-opts store))))
+  (let [opts (boring-opts store)]
+    (cond
+      (:index store)
+      (boring/encode-indexed value (assoc opts :index (:index store)))
+
+      (:navigable? store)
+      (boring/encode value (assoc opts :stringref false))
+
+      :else (boring/encode value opts))))
 
 (defn- store-encode
   "Encode a value. Always boring; the legacy format is read-only now.
@@ -290,7 +326,7 @@
 ;;; Store record
 
 (defrecord LMDBStore [env ^String path locks write-hooks type-handlers
-                      registry index key-format versioned?]
+                      registry index navigable? key-format versioned?]
   p/PEDNKeyValueStore
   (-exists? [this key opts]
     (async+sync (:sync? opts) *default-sync-translation*
@@ -597,7 +633,8 @@
 
      ;; With NORDAHEAD flag for large datasets:
      (def store (connect-store \"/tmp/big-store\" :flags n/MDB_NORDAHEAD))"
-  [path & {:keys [map-size flags type-handlers registry index format versioned?] :as params
+  [path & {:keys [map-size flags type-handlers registry index navigable? format
+                  versioned?] :as params
            :or {map-size +default-map-size+
                 flags 0}}]
   ;; REFUSED, not ignored. This store bypasses DefaultStore entirely and uses
@@ -647,8 +684,12 @@
               {:keys [key-format versioned?]} (detect-format! env path format versioned?)]
           ;; locks is always nil - we use LMDB transactions for atomicity
           ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
-          (->LMDBStore env path nil (atom {}) handlers registry index key-format
-                       versioned?))
+          (->LMDBStore env path nil (atom {}) handlers registry index
+                       ;; An index implies navigability: encode-indexed turns
+                       ;; stringref off itself, and a blob that cannot be
+                       ;; navigated has no use for one.
+                       (boolean (or navigable? index))
+                       key-format versioned?))
         (catch Throwable t
           (n/close-env env)
           (throw t))))))
@@ -1011,6 +1052,54 @@
   ([^LMDBStore store spec]
    (let [kf (:key-format store)]
      (make-range store spec false (fn [[kb _]] (decode-key kf kb)) "scan-keys"))))
+
+(defn project
+  "Ordered `[user-key projected]` over a range, WITHOUT materialising the blobs.
+
+   `path` is a `get-in`-style path into the stored value:
+
+     (s/project store {:prefix [\"user\"]} [:profile :address :city])
+
+   The store's Range picks the rows; `boring.nav` picks the columns. Neither
+   decodes what it does not need, so a projection over a million blobs
+   allocates per field rather than per document. Measured against a full decode
+   of the same blob: 0.8 us versus 19.7 us at 8 KB, 129 us versus 4.3 ms at
+   1.4 MB -- the gap widens with size.
+
+   REQUIRES A NAVIGABLE STORE (`:navigable? true` or `:index`). Stringref, the
+   default, is deliberately unnavigable: a cursor holds an offset and cannot
+   resolve a reference defined earlier in the stream. This refuses rather than
+   silently falling back to decoding, because a silent fallback would make the
+   whole point of the call disappear into a performance mystery.
+
+   The cursor never escapes: `nav/value` is called inside the read transaction
+   and only plain values are returned."
+  ([store spec path] (project store spec path nil))
+  ([^LMDBStore store spec path not-found]
+   (assert-ordered! store "project")
+   (when-not (:navigable? store)
+     (throw (ex-info (str "project needs a navigable store. This one writes "
+                          "stringref-compressed blobs, which cannot be "
+                          "navigated -- a cursor holds an offset and cannot "
+                          "resolve a reference defined earlier in the stream. "
+                          "Reconnect with :navigable? true (about +17% size) "
+                          "or use scan, which decodes.")
+                     {:type :store-configuration-error
+                      :backend "konserve-lmdb" :path (:path store)})))
+   (let [kf (:key-format store)
+         opts (boring-opts store)
+         ;; The value blob is a {:meta .. :value ..} wrapper, so every user path
+         ;; is rooted at :value. Callers say what they mean about their data,
+         ;; not about our envelope.
+         full (into [:value] path)]
+     (make-range store spec true
+                 (fn [[kb vb]]
+                   [(decode-key kf kb)
+                    (let [cur (reduce (fn [c k] (when c (clojure.core/get c k)))
+                                      (nav/source ^bytes vb opts)
+                                      full)]
+                      (if cur (nav/value cur) not-found))])
+                 "project"))))
 
 (defn current-sequence
   "Allocate and return the store's current sequence.

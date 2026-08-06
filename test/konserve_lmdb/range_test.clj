@@ -336,3 +336,87 @@
                (finally (s/release-store st))))
         (finally (delete-dir (File. from)) (delete-dir (File. to))
                  (delete-dir (File. to2)))))))
+
+;;; Projection: Range picks rows, boring.nav picks columns
+
+(defn- nav-store [path] (s/connect-store path :navigable? true))
+
+(deftest project-agrees-with-decode
+  (testing "the whole point is to skip materialisation, so it must return
+            exactly what decoding and get-in would"
+    (let [path (tmp-path) store (nav-store path)]
+      (try
+        (doseq [i (range 50)]
+          (k/assoc store ["u" i] {:id i :profile {:address {:city (str "c" (mod i 5))}}}
+                   {:sync? true}))
+        (is (= (into {} (map (fn [[kk v]] [kk (get-in v [:profile :address :city])]))
+                     (s/scan store {:prefix ["u"]}))
+               (into {} (s/project store {:prefix ["u"]} [:profile :address :city]))))
+        (is (= 50 (count (s/project store {:prefix ["u"]} [:id]))))
+        (finally (s/release-store store) (delete-dir (File. path)))))))
+
+(deftest project-honours-range-and-not-found
+  (let [path (tmp-path) store (nav-store path)]
+    (try
+      (doseq [i (range 10)] (k/assoc store ["u" i] {:id i} {:sync? true}))
+      (is (= [0 1 2] (mapv second (s/project store {:prefix ["u"] :limit 3} [:id]))))
+      (is (= [::none] (distinct (map second (s/project store {:prefix ["u"] :limit 4}
+                                                       [:no :such] ::none))))
+          "an absent path yields the not-found value, not a throw")
+      (is (= (reverse (range 10))
+             (mapv second (s/project store {:prefix ["u"] :reverse? true} [:id])))
+          "and it composes with direction")
+      (finally (s/release-store store) (delete-dir (File. path))))))
+
+(deftest project-refuses-a-non-navigable-store
+  (testing "stringref blobs cannot be navigated at all. Silently falling back
+            to decoding would make the entire point of the call vanish into a
+            performance mystery, so it refuses."
+    (let [path (tmp-path) store (s/connect-store path)]   ; default = stringref
+      (try
+        (k/assoc store ["u" 1] {:id 1} {:sync? true})
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"navigable"
+                              (doall (s/project store {:prefix ["u"]} [:id]))))
+        (finally (s/release-store store) (delete-dir (File. path)))))))
+
+(deftest project-is-reducible-like-any-range
+  (let [path (tmp-path) store (nav-store path)]
+    (try
+      (doseq [i (range 20)] (k/assoc store ["u" i] {:id i} {:sync? true}))
+      (is (= 190 (reduce (fn [acc [_ v]] (+ acc v)) 0
+                         (s/project store {:prefix ["u"]} [:id]))))
+      (is (= 20 (count (s/project store {:prefix ["u"]} [:id]))))
+      (finally (s/release-store store) (delete-dir (File. path))))))
+
+(deftest navigable-and-index-are-separate-decisions
+  (testing ":index implies navigability, but navigability does not imply an
+            index -- the +17% is stringref, the index frame is +1% on top"
+    (let [p1 (tmp-path) p2 (tmp-path) p3 (tmp-path)]
+      (try
+        (let [plain (s/connect-store p1)
+              nav   (s/connect-store p2 :navigable? true)
+              idx   (s/connect-store p3 :index 16)]
+          (try
+            (is (false? (:navigable? plain)))
+            (is (true? (:navigable? nav)))
+            (is (true? (:navigable? idx)) ":index implies :navigable?")
+            ;; Repeated map keys are what stringref compresses, so the size
+            ;; claim only holds for data that has them.
+            (let [v {:rows (vec (for [i (range 40)]
+                                  {:city "Berlin" :country "Germany"
+                                   :status "active" :n i}))}]
+              (doseq [st [plain nav idx]] (k/assoc st ["u" 1] v {:sync? true}))
+              (is (< (alength ^bytes (s/get plain ["u" 1]))
+                     (alength ^bytes (s/get nav ["u" 1])))
+                  "stringref is smaller when strings actually repeat")
+              (is (every? #(= v (k/get % ["u" 1] nil {:sync? true})) [plain nav idx])
+                  "and all three round-trip identically"))
+            ;; ...and it is a small net LOSS when they do not, which is worth
+            ;; pinning: the choice is about the data, not a free win.
+            (let [v {:id 1 :xs (vec (range 100))}]
+              (doseq [st [plain nav]] (k/assoc st ["u" 2] v {:sync? true}))
+              (is (>= (alength ^bytes (s/get plain ["u" 2]))
+                      (alength ^bytes (s/get nav ["u" 2])))
+                  "with nothing repeated, stringref costs rather than saves"))
+            (finally (run! s/release-store [plain nav idx]))))
+        (finally (run! #(delete-dir (File. %)) [p1 p2 p3]))))))
