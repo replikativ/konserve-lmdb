@@ -50,8 +50,10 @@
 (def ^:private tombstone (byte-array 0))
 
 (defn tombstone?
-  "A zero-length value. Unambiguous: no boring or legacy blob is empty, since
-   both always encode a `{:meta ... :value ...}` map."
+  "A zero-length value. Unambiguous, because no stored blob can be empty:
+   legacy and v2 blobs encode a `{:meta ... :value ...}` map, and a v3 blob is a
+   five-byte header followed by two CBOR items. The v2 reasoning is quoted
+   often enough that it is worth saying the v3 one does not depend on it."
   [^bytes vb]
   (or (nil? vb) (zero? (alength vb))))
 
@@ -289,7 +291,10 @@
     (cond
       (nil? anchor-idx) (assoc base :victims [] :whole-group? false)
 
-      (and (tombstone? (nth newest 2))
+      ;; `(nth newest 2)` is ALREADY the tombstone verdict -- see `entry-seq`,
+      ;; which computes it inside the read transaction rather than copying the
+      ;; value out so this line can ask about its length.
+      (and (nth newest 2)
            (let [sq (second newest)] (and sq (<= (long sq) w))))
       (assoc base :victims (mapv first entries) :whole-group? true)
 
@@ -297,18 +302,37 @@
                    :whole-group? false))))
 
 (defn- entry-seq
-  "Lazy [key-bytes seq-or-nil value-bytes] over `[start,end)`, skipping the
-   reserved space. Read transactions only."
+  "Lazy [key-bytes seq-or-nil tombstone? group-prefix] over `[start,end)`,
+   skipping the reserved space. Read transactions only.
+
+   THE VALUE IS NEVER COPIED OUT. The mark pass asks exactly one question about
+   a value -- is it a tombstone, which is to say is it empty -- and that is a
+   length, not a document. This used to scan `:values? true` without a row-fn,
+   so a GC mark over a store of 32 KB documents copied every one of them out of
+   LMDB's mapping to check a length. The row-fn answers inside the transaction
+   and only the boolean escapes.
+
+   `scan-chunk` still needs `:values? true`: that is what makes it look at the
+   value slot at all, and the row-fn is what stops it copying."
   [env start end chunk-size]
   (lazy-seq
    (let [batch (n/scan-chunk env {:start start :end end :limit chunk-size
-                                  :values? true})
+                                  :values? true
+                                  :row-fn (fn [_kb src]
+                                            ;; `val-source` yields nil for a
+                                            ;; zero-length value, but say it
+                                            ;; both ways rather than rest on
+                                            ;; that: this IS the tombstone test.
+                                            (or (nil? src)
+                                                (zero? (.size ^org.replikativ.boring.ByteSource src))))})
          decoded (->> batch
+                      ;; Reserved keys are dropped BEFORE `group-of`, which
+                      ;; decodes -- `store-key->user-key` throws on one.
                       (remove (fn [[^bytes kb _]]
                                 (= 0xFF (bit-and (aget kb 0) 0xff))))
-                      (map (fn [[^bytes kb ^bytes vb]]
+                      (map (fn [[^bytes kb tomb?]]
                              (let [gp (group-of kb)]
-                               [kb (kk/store-key-seq kb gp) vb (vec gp)]))))]
+                               [kb (kk/store-key-seq kb gp) tomb? (vec gp)]))))]
      (cond
        (empty? batch) nil
        (< (count batch) chunk-size) decoded
