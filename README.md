@@ -68,6 +68,26 @@ If the library is in a non-standard location, set `KONSERVE_LMDB_LIB`:
 export KONSERVE_LMDB_LIB=/path/to/liblmdb.so
 ```
 
+### Enabling native access
+
+Loading LMDB is a restricted operation, so without a JVM flag you get:
+
+```
+WARNING: A restricted method in java.lang.System has been called
+WARNING: Restricted methods will be blocked in a future release unless
+         native access is enabled
+```
+
+Add the flag to your `:jvm-opts`:
+
+```clojure
+:jvm-opts ["--enable-native-access=ALL-UNNAMED"]
+```
+
+This is not merely cosmetic. The JVM currently warns; a future release will
+refuse, and the store will fail to open rather than print a warning. Every
+alias in this repository's own `deps.edn` sets it.
+
 ## Usage
 
 Add to your dependencies:

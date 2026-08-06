@@ -6,6 +6,7 @@
             [konserve-lmdb.native :as n]
             [konserve-lmdb.buffer :as buf]
             [konserve-lmdb.keys :as kk]
+            [konserve-lmdb.migrate :as mig]
             [boring.core :as boring])
   (:import [java.io File]
            [java.util UUID]))
@@ -301,3 +302,31 @@
               (is (= :old (:key (ex-data e))) "and it says WHICH key"))
             (finally (s/release-store store))))
         (finally (delete-dir (File. path)))))))
+
+(deftest a-migrated-store-is-navigable-and-can-project
+  (testing "detect-format! reads every flag from the MARKER and nowhere else,
+            so a flag the migration omits is not a default -- it is nil, and
+            `(boolean nil)` is false. `:navigable?` was omitted, which made
+            every migrated store refuse `project` and `fold` with a message
+            about stringref that had nothing to do with the real cause."
+    (let [v1 (tmp-path) v3 (tmp-path)]
+      (try
+        (make-v1-store! v1 (into {} (map (fn [i] [[:u i] {:n i}])) (range 20)))
+        (mig/migrate-store! v1 v3)
+        (let [store (s/connect-store v3)]
+          (try
+            (is (true? (:navigable? store)) "navigable by default, as a new store is")
+            (is (= 20 (count (k/keys store {:sync? true}))))
+            (is (= {:n 7} (k/get store [:u 7] nil {:sync? true})))
+            (is (= 20 (count (into [] (s/project store {:prefix [:u]} [:n]))))
+                "and project works, which is the whole point of the flag")
+            (finally (s/release-store store))))
+        (testing "and it can be declined explicitly"
+          (let [v3b (tmp-path)]
+            (try
+              (mig/migrate-store! v1 v3b :navigable? false)
+              (let [store (s/connect-store v3b)]
+                (try (is (false? (:navigable? store)))
+                     (finally (s/release-store store))))
+              (finally (delete-dir (File. ^String v3b))))))
+        (finally (delete-dir (File. ^String v1)) (delete-dir (File. ^String v3)))))))

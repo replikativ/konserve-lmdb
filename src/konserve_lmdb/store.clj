@@ -70,7 +70,28 @@
 (def format-marker-key  (byte-array [(unchecked-byte reserved-tag) (unchecked-byte 0x00)]))
 (def sequence-key       (byte-array [(unchecked-byte reserved-tag) (unchecked-byte 0x01)]))
 
-(def ^:const current-format-version 2)
+(def ^:const current-format-version
+  "The store format a NEW store is created with.
+
+  v3 changed the value layout only -- see `split-tag`. Keys are identical to
+  v2, and the three value layouts are decidable from byte 0, so a v2 store
+  needs no migration: it is opened as-is and new writes simply use the new
+  layout. `compatible-format-versions` is what that permission looks like.
+
+  The number is still bumped, because a NEW store written by this version must
+  refuse to open under an older library -- an older `store-decode` would meet
+  0x1C and raise `reserved additional-info 28` on every read instead of saying
+  what was actually wrong."
+  3)
+
+(def ^:private compatible-format-versions
+  "Versions this library can open and keep writing to.
+
+  v2 and v3 share a key layout and interoperate per blob, so a v2 store is not
+  migrated on open -- it is used. Its existing entries keep the v2 envelope and
+  read a little slower; anything rewritten gets the v3 layout. Migration is for
+  the speed, not for correctness, which is the opposite of the v1 situation."
+  #{2 3})
 
 ;; There is deliberately no `reserved-key?` predicate. Every caller that used to
 ;; need one -- `-keys`, and every unbounded range -- bounds its scan at
@@ -152,7 +173,7 @@
                            "a future release.")))
           {:key-format :v1 :versioned? false :navigable? false})
 
-      (= detected current-format-version)
+      (contains? compatible-format-versions detected)
       (do (when (and (some? versioned?)
                      (not= (boolean versioned?) (boolean (:versioned? marker))))
             (throw (ex-info (str "Store at " path " was created with :versioned? "
@@ -186,18 +207,72 @@
 ;;; Helper for registry-aware encode/decode
 
 (def ^:const legacy-map-tag
-  "`buffer/TAG_MAP`. Every value this store has ever written is a
+  "`buffer/TAG_MAP`. Every value the pre-boring format wrote is a
   `{:meta ... :value ...}` map, so a legacy blob ALWAYS starts with this byte.
 
   That is what makes the format discriminable without a header. CBOR encodes a
   map as 0xa0-0xbb, or opens with 0xd9 0x01 0x00 under stringref, and 0x0c is
-  CBOR for the integer 12 -- which a konserve value never is, because it is
-  always a map. So the two formats cannot collide on byte 0, and neither needs
-  a version tag: both are already self-describing there.
+  CBOR for the integer 12 -- which a WRAPPED konserve value never is, because
+  it is always a map.
 
-  `legacy-blobs-start-with-the-map-tag` pins the invariant, since the whole
-  scheme rests on it."
+  Note the qualifier. That invariant covers the legacy and v2 layouts, both of
+  which wrap; it says nothing about a bare value, and `(k/assoc store :k 12)`
+  under a bare layout would write exactly this byte. `split-tag` below does not
+  rest on any such invariant.
+
+  `legacy-blobs-start-with-the-map-tag` pins this one, since v1 and v2 still
+  rest on it."
   0x0C)
+
+(def ^:const split-tag
+  "First byte of a v3 blob, which is `<0x1C><meta-len:u32><meta><value>`.
+
+  NOT A WELL-FORMED CBOR INITIAL BYTE, and that is the whole point. RFC 8949
+  reserves additional information 28-30, so major type 0 with ai=28 -- 0x1C --
+  cannot begin any valid CBOR item. No boring blob starts with it, no legacy
+  blob starts with it (0x0C), and no bare value a user could store starts with
+  it either, because a bare value is a CBOR item and this byte cannot open one.
+
+  This is a discriminator grounded in the SPEC rather than in a konserve
+  invariant, which is what `legacy-map-tag` is. That difference matters: the
+  layout below no longer wraps values, so the `a konserve value is always a
+  map` argument is gone, and a scheme that needed it could not be extended
+  safely. Three formats now coexist and every one of them is decidable from
+  byte 0 alone -- so a store may hold a mix indefinitely and no migration is
+  required to READ one.
+
+  `split-blobs-cannot-be-confused-with-a-value` pins it.
+
+  ## Why the layout
+
+  A `{:meta .. :value ..}` map is sequential, so one of the two must be walked
+  past to reach the other: `:meta` was cheap only because it was written first,
+  and every projection paid to skip it. Putting the metadata's length in front
+  makes both constant-time from one key. Measured over 20k rows, one field:
+
+    envelope   0.163 us/row read, 0.766 meta, 124 B
+    v3         0.091         ,    0.726     , 111 B
+    bare value 0.086 (the floor -- no metadata stored at all)
+
+  Reads reach the floor, metadata stays constant-time, and the blob is SMALLER:
+  five header bytes cost less than a map head plus the two tag-27 keyword keys
+  `:meta` and `:value`, which are about nine bytes each.
+
+  The alternative considered was a second LMDB key holding the metadata
+  (doc/plan-split-meta.md). It reaches the same read speed and costs a second
+  B-tree entry per value, a second put per write in a distant subtree, twice
+  the keys, +5% on disk, and a rewrite of versioned GC, tombstones and all
+  three delete paths. This costs five bytes."
+  0x1C)
+
+(def ^:const split-header-size
+  "`split-tag` plus a four-byte big-endian metadata length.
+
+  Fixed width rather than a varint: the value's offset is then a load and an
+  add with no branch, on a path that runs per row. Four bytes caps metadata at
+  4 GiB, which is not a limit anyone will meet -- konserve metadata is a key, a
+  type and a timestamp."
+  5)
 
 (defn- boring-opts
   "Encode/decode options for this store.
@@ -288,17 +363,101 @@
       (.copyTo s 0 out 0 n)
       out)))
 
-(defn- legacy?
-  "Whether a blob is in the pre-boring format -- see `legacy-map-tag`.
+(defn- blob-byte
+  "Byte `i` of a blob, whether it is an array or a source over the mapping.
+   -1 past the end, so a truncated blob classifies as no format at all rather
+   than raising here."
+  ^long [blob ^long i]
+  (if (bytes? blob)
+    (if (< i (alength ^bytes blob)) (bit-and (aget ^bytes blob i) 0xff) -1)
+    (let [^ByteSource s blob]
+      (if (< i (.size s)) (bit-and (.at s i) 0xff) -1))))
 
-   Takes an array OR a `ByteSource` over LMDB's mapping, so a scan can classify
-   a row without copying it first. One byte is read either way."
+(defn- legacy?
+  "Whether a blob is in the pre-boring format -- see `legacy-map-tag`."
   [blob]
-  (= legacy-map-tag
-     (if (bytes? blob)
-       (when (pos? (alength ^bytes blob)) (bit-and (aget ^bytes blob 0) 0xff))
-       (let [^ByteSource s blob]
-         (when (pos? (.size s)) (bit-and (.at s 0) 0xff))))))
+  (= legacy-map-tag (blob-byte blob 0)))
+
+(defn- split?
+  "Whether a blob is in the v3 length-prefixed layout -- see `split-tag`."
+  [blob]
+  (= split-tag (blob-byte blob 0)))
+
+(defn- value-offset
+  "Where the value item starts in a v3 blob.
+
+   THE POINT OF THE WHOLE LAYOUT: four byte loads and an add, with no
+   dependence on the metadata's contents. In the v2 envelope the same question
+   meant walking the entire metadata map, on every row of every scan."
+  ^long [blob]
+  (+ split-header-size
+     (bit-or (bit-shift-left (blob-byte blob 1) 24)
+             (bit-shift-left (blob-byte blob 2) 16)
+             (bit-shift-left (blob-byte blob 3) 8)
+             (blob-byte blob 4))))
+
+(defn- stringref-wrapped?
+  "Whether the item at `off` opens with CBOR tag 256, boring's stringref
+   namespace.
+
+   SUCH AN ITEM CANNOT BE NAVIGATED. A stringref is an INDEX into a table built
+   by reading the stream in order, and a cursor holds an offset -- so a
+   navigator reaching a reference has no table to resolve it against.
+
+   Navigation over one does not raise; it MISSES. The probe bytes simply never
+   match, every field reports absent, and a projection returns the not-found
+   value for a document that has the field. So the condition has to be tested
+   for rather than caught, which is what this is for. `project` used to raise
+   only because the stringref wrapper sat at the ROOT of a v2 blob and boring's
+   cursor refused to descend it; under v3 the wrapper is on the value item and
+   the same blob went quietly to nil. `fold` never raised either way."
+  [blob ^long off]
+  (and (= 0xD9 (blob-byte blob off))
+       (= 0x01 (blob-byte blob (+ off 1)))
+       (= 0x00 (blob-byte blob (+ off 2)))))
+
+(defn- unnavigable-value!
+  [key cause]
+  (throw (ex-info (str "Cannot navigate the value at key " (pr-str key)
+                       ". It was most likely written before this store was "
+                       "navigable; stringref blobs cannot be navigated. "
+                       "Rewrite the key, or use scan, which decodes.")
+                  {:type :konserve-lmdb/unnavigable-value :key key}
+                  cause)))
+
+(defn- split-blob
+  "`<0x1C><meta-len:u32><meta item><value item>` from two already-encoded items."
+  ^bytes [^bytes mb ^bytes vb]
+  (let [ml (alength mb)
+        out (byte-array (+ split-header-size ml (alength vb)))]
+    (aset-byte out 0 (unchecked-byte split-tag))
+    (aset-byte out 1 (unchecked-byte (unsigned-bit-shift-right ml 24)))
+    (aset-byte out 2 (unchecked-byte (unsigned-bit-shift-right ml 16)))
+    (aset-byte out 3 (unchecked-byte (unsigned-bit-shift-right ml 8)))
+    (aset-byte out 4 (unchecked-byte ml))
+    (System/arraycopy mb 0 out split-header-size ml)
+    (System/arraycopy vb 0 out (+ split-header-size ml) (alength vb))
+    out))
+
+(defn- store-encode-entry
+  "Encode a konserve entry -- metadata and value -- in the v3 layout.
+
+  Two `boring/encode` calls and a copy, where v2 made one call on a two-entry
+  map. The extra call is not extra WORK: the map's own entries had to be
+  encoded either way, and what is saved is the map head and the two tag-27
+  keyword keys. The blob comes out smaller, 111 B against 124 B on a
+  three-field record with standard konserve metadata."
+  ^bytes [store meta value]
+  (split-blob (encode-boring store meta) (encode-boring store value)))
+(defn ^:no-doc encode-entry
+  "`store-encode-entry`, for a caller with no connected store.
+
+   `konserve-lmdb.migrate` writes entries into a target env directly, so it
+   needs the encoder without the record around it. `store-like` is any map
+   carrying `:registry`, `:navigable?` and `:index` -- the three things
+   `encode-boring` reads."
+  ^bytes [store-like meta value]
+  (store-encode-entry store-like meta value))
 
 (defn- store-decode
   "Decode a value, dispatching on the format it was written in.
@@ -306,13 +465,28 @@
   PER BLOB, not per store -- exactly konserve's own model. A store holds a mix
   indefinitely and switching the encoding needs no migration: values already
   written keep their format forever, and every read looks at the byte in front
-  of it. Measured free: the check is one array load against a ~18 us decode."
+  of it. Measured free: the check is one array load against a ~18 us decode.
+
+  THREE FORMATS NOW, all decidable from byte 0 -- see `split-tag`. v3 is not a
+  map on the wire at all, so it is reassembled into the `{:meta .. :value ..}`
+  shape every caller here already expects. Callers that want only one half
+  should say so: `store-decode-meta` and `store-decode-value` each read one
+  item and leave the other's bytes untouched, which is the entire reason the
+  layout exists."
   [store ^bytes data-bytes]
-  (if (legacy? data-bytes)
+  (cond
+    (split? data-bytes)
+    (let [opts (boring-opts store)
+          vo (value-offset data-bytes)]
+      {:meta (boring/decode-at data-bytes split-header-size opts)
+       :value (boring/decode-at data-bytes vo opts)})
+
+    (legacy? data-bytes)
     (if-let [registry (:type-handlers store)]
       (buf/decode-with-registry registry data-bytes)
       (buf/decode data-bytes))
-    (boring/decode data-bytes (boring-opts store))))
+
+    :else (boring/decode data-bytes (boring-opts store))))
 
 (defn- custom-handlers?
   "Whether this store has any user-registered legacy type handlers.
@@ -346,17 +520,17 @@
   this the mapping itself rather than a copy of it. `ctx` is an optional
   `nav/context`; without one this decodes.
 
-  BOTH FORMATS NOW SKIP THE VALUE. The legacy format always did. boring did
-  not -- it decoded the whole document to take `:meta` off the front, on the GC
-  enumeration path, where the value is precisely what nobody asked for.
+  NO FORMAT READS THE VALUE. The legacy format never did. v3 does not because
+  the metadata is a whole item at a fixed offset. v2 does not because `:meta`
+  happens to be the FIRST KEY ON THE WIRE -- the envelope is a two-entry
+  array-map and boring preserves insertion order, so every v2 blob opens
+  `a2 d8 27 65 3a 6d 65 74 61` and navigation reaches `:meta` without skipping
+  the value at all.
 
-  What makes the fast path possible is that `:meta` IS THE FIRST KEY ON THE
-  WIRE: the envelope is a two-entry array-map and boring preserves insertion
-  order, so every blob opens `a2 d8 27 65 3a 6d 65 74 61` and navigation
-  reaches `:meta` WITHOUT SKIPPING THE VALUE AT ALL. The cost is O(1) in
-  document size, not O(n). Measured over a whole store: 4.331 us/row through
-  the old path against 1.734 at 193-byte records, and 69.0 against 9.5 at
-  32 KB, where the old path dragged every document past to read a timestamp.
+  That last one is luck, and v3 stops relying on it. Measured over a whole
+  store: 4.331 us/row through the pre-nav path against 1.734 at 193-byte
+  records, and 69.0 against 9.5 at 32 KB, where the old path dragged every
+  document past to read a timestamp.
 
   Falls back to a full decode when there is no context, when navigation raises,
   and when it finds no `:meta`. The middle case is a blob written before the
@@ -370,16 +544,24 @@
   keys and duplicated entries in the compliance suite rather than as an error."
   ([store blob] (store-decode-meta store blob nil))
   ([store blob ctx]
-   (if (legacy? blob)
+   (cond
+     ;; v3: one item at a fixed offset. No navigation, no context needed, and
+     ;; nothing about the value is touched -- not even its length.
+     (split? blob)
+     (boring/decode-at (blob-bytes blob) split-header-size (boring-opts store))
+
      ;; The legacy meta-only decoder reads through the GLOBAL decoder and has no
      ;; access to a store's `:type-handlers`, so a meta map holding a
      ;; custom-typed key would decode to the wrong thing. Registered handlers
      ;; are rare and a wrong key is worse than a slow one, so those stores take
      ;; the registry-aware full decode instead.
+     (legacy? blob)
      (let [bs (blob-bytes blob)]
        (if (custom-handlers? store)
          (:meta (store-decode store bs))
          (buf/decode-meta-only-from-bytes bs)))
+
+     :else
      (or (when ctx
            (try
              (when-let [cur (clojure.core/get (nav/source blob ctx) :meta)]
@@ -390,6 +572,26 @@
          ;; costs a blob, but reporting nil metadata for a key that has some
          ;; would be a silently wrong GC decision.
          (:meta (store-decode store (blob-bytes blob)))))))
+
+(defn- store-decode-value
+  "Just the value of a stored blob, in whichever format it was written.
+
+  The mirror of `store-decode-meta`, and on v3 it is the same trick in the
+  other direction: one item at an offset the header states, with the metadata's
+  bytes never read. On v2 and legacy there is no way to avoid decoding the
+  whole map and taking `:value` from it, because the value's position depends
+  on the metadata's size -- which is the entire reason v3 exists.
+
+  A blob with no konserve wrapper at all -- one the Direct API wrote -- has no
+  value to take, and this reports `::no-wrapper` rather than nil so the caller
+  can tell it apart from a stored nil."
+  [store ^bytes data-bytes]
+  (if (split? data-bytes)
+    (boring/decode-at data-bytes (value-offset data-bytes) (boring-opts store))
+    (let [data (store-decode store data-bytes)]
+      (if (and (map? data) (contains? data :meta))
+        (:value data)
+        ::no-wrapper))))
 
 (defn- make-buf-decode-fn
   "A ByteBuffer decode function for `get-decode-in-txn`.
@@ -410,7 +612,16 @@
         (if-let [registry (:type-handlers store)]
           (buf/decode-from* registry buf)
           (buf/decode-from buf))
-        (boring/decode (bmm/segment-source (MemorySegment/ofBuffer buf)) opts)))))
+        ;; A ByteSource, so `split?` and `value-offset` classify it exactly as
+        ;; they do a byte array. FORGETTING v3 HERE WAS A REAL BUG, not a slow
+        ;; path: this is the read half of every read-modify-write, so a v3 blob
+        ;; reached `boring/decode` as raw CBOR and raised `reserved
+        ;; additional-info 28` -- 0x1C read as an item rather than as a header.
+        (let [src (bmm/segment-source (MemorySegment/ofBuffer buf))]
+          (if (split? src)
+            {:meta (boring/decode-at src split-header-size opts)
+             :value (boring/decode-at src (value-offset src) opts)}
+            (boring/decode src opts)))))))
 
 ;;; Reads that respect the store's mode
 
@@ -497,15 +708,23 @@
                  (let [key (first key-vec)
                        path (rest key-vec)]
                    (if-let [data-bytes (current-value-bytes this key)]
-                     (let [data (store-decode this data-bytes)]
-                       ;; Check for Direct API data (missing :meta key)
-                       (when-not (contains? data :meta)
-                         (throw (ex-info "Data was written with Direct API (store/put), not konserve API (k/assoc). Use store/get to read it, or re-write with k/assoc."
-                                         {:key key :data-keys (keys data)})))
-                       (let [value (:value data)]
-                         (if (seq path)
-                           (get-in value path not-found)
-                           (if (nil? value) not-found value))))
+                     ;; Reads the value item only. On v3 the metadata's bytes
+                     ;; are never touched -- its length is in the header.
+                     (let [value (store-decode-value this data-bytes)]
+                       ;; A Direct-API blob can DECODE FINE and still be
+                       ;; meaningless here, because arbitrary bytes are often
+                       ;; valid CBOR. `store-decode-value` reports the absence
+                       ;; of a konserve wrapper structurally rather than
+                       ;; relying on the codec to fail, and distinguishes it
+                       ;; from a stored nil.
+                       (when (identical? ::no-wrapper value)
+                         (throw (ex-info (str "Data was written with Direct API (store/put), "
+                                              "not konserve API (k/assoc). Use store/get to "
+                                              "read it, or re-write with k/assoc.")
+                                         {:key key})))
+                       (if (seq path)
+                         (get-in value path not-found)
+                         (if (nil? value) not-found value)))
                      not-found)))))
 
   (-assoc-in [this key-vec meta-up-fn val opts]
@@ -529,8 +748,7 @@
                            new-value (if (seq path)
                                        (assoc-in old-value path val)
                                        val)
-                           new-data {:meta new-meta
-                                     :value new-value}]
+                           blob (store-encode-entry this new-meta new-value)]
                        ;; A new version rather than an overwrite. The sequence
                        ;; is allocated INSIDE this write transaction, so it is
                        ;; unique under LMDB's single writer.
@@ -538,7 +756,7 @@
                                      (if versioned?
                                        (kk/versioned-key key (next-sequence! txn))
                                        key-bytes)
-                                     (store-encode this new-data))
+                                     blob)
                        [old-value new-value]))))))
 
   (-update-in [this key-vec meta-up-fn up-fn opts]
@@ -566,8 +784,7 @@
                            new-value (if (seq path)
                                        (assoc-in old-value path new-target)
                                        new-target)
-                           new-data {:meta new-meta
-                                     :value new-value}]
+                           blob (store-encode-entry this new-meta new-value)]
                        ;; A new version rather than an overwrite. The sequence
                        ;; is allocated INSIDE this write transaction, so it is
                        ;; unique under LMDB's single writer.
@@ -575,7 +792,7 @@
                                      (if versioned?
                                        (kk/versioned-key key (next-sequence! txn))
                                        key-bytes)
-                                     (store-encode this new-data))
+                                     blob)
                        [old-value new-value]))))))
 
   (-dissoc [_ key opts]
@@ -616,10 +833,8 @@
                                               ;; type should be :edn (keyword), not actual Class
                                               new-meta (if meta-up-fn
                                                          (meta-up-fn key :edn old-meta)
-                                                         old-meta)
-                                              new-data {:meta new-meta
-                                                        :value val}]
-                                          [key-bytes (store-encode this new-data)]))
+                                                         old-meta)]
+                                          [key-bytes (store-encode-entry this new-meta val)]))
                                       kvs)]
                    (n/lmdb-multi-put env kv-pairs)
                    (into {} (map (fn [[k _]] [k true]) kvs))))))
@@ -740,8 +955,7 @@
                            old-value (:value old-data)
                            ;; meta-up-fn is (partial meta-update key :binary) which takes [old]
                            new-meta (if meta-up-fn (meta-up-fn old-meta) old-meta)
-                           new-data {:meta new-meta
-                                     :value bytes-val}]
+                           blob (store-encode-entry this new-meta bytes-val)]
                        ;; A new version rather than an overwrite. The sequence
                        ;; is allocated INSIDE this write transaction, so it is
                        ;; unique under LMDB's single writer.
@@ -749,7 +963,7 @@
                                      (if versioned?
                                        (kk/versioned-key key (next-sequence! txn))
                                        key-bytes)
-                                     (store-encode this new-data))
+                                     blob)
                        [old-value bytes-val]))))))
 
   p/PWriteHookStore
@@ -1179,16 +1393,16 @@
      (make-range store spec true
                  (fn [[kb vb]]
                    (let [key (decode-key kf kb)]
-                     [key (try (let [data (store-decode store vb)]
+                     [key (try (let [value (store-decode-value store vb)]
                                  ;; A Direct-API blob can DECODE FINE and still
                                  ;; be meaningless here -- arbitrary bytes are
                                  ;; often valid CBOR. So check for the konserve
                                  ;; wrapper structurally rather than relying on
                                  ;; the codec to fail. -get-in makes the same
                                  ;; check for the same reason.
-                                 (when-not (and (map? data) (contains? data :meta))
+                                 (when (identical? ::no-wrapper value)
                                    (throw (ex-info "no konserve metadata wrapper" {})))
-                                 (:value data))
+                                 value)
                                (catch Exception e
                                  ;; Almost always a Direct-API blob: those carry
                                  ;; no {:meta ... :value ...} wrapper, so the
@@ -1262,10 +1476,15 @@
          ;; belongs to each source. Only the key cache is shared, because only
          ;; it is document-independent.
          ctx (nav/context (boring-opts store))
-         ;; The value blob is a {:meta .. :value ..} wrapper, so every user path
-         ;; is rooted at :value. Callers say what they mean about their data,
-         ;; not about our envelope.
-         full (into [:value] path)]
+         ;; ROOTING THE PATH IS A PER-BLOB DECISION, because the layout is.
+         ;; A v3 blob states where its value item begins, so navigation starts
+         ;; there and the user's path is used verbatim. A v2 blob wraps the
+         ;; value in `{:meta .. :value ..}`, so the path has to be rooted at
+         ;; `:value` and every row pays to walk past the metadata first --
+         ;; which is precisely what v3 exists to stop doing. Either way callers
+         ;; say what they mean about their data, not about our envelope.
+         path (vec path)
+         wrapped-path (into [:value] path)]
      (make-range store spec true
                  (fn [[kb v]] [(decode-key kf kb) v])
                  "project"
@@ -1279,7 +1498,11 @@
                  ;; the scan's arena and reading it afterwards raises
                  ;; IllegalStateException.
                  (fn [kb src]
-                   (let [cur (try
+                   (let [v3? (split? src)
+                         root (if v3? (value-offset src) 0)
+                         _ (when (stringref-wrapped? src root)
+                             (unnavigable-value! (decode-key kf kb) nil))
+                         cur (try
                                (reduce (fn [c k]
                                          ;; `nth` for an integer step, not `get`.
                                          ;; boring's Cursor answers `get` with an
@@ -1291,23 +1514,14 @@
                                            (if (integer? k)
                                              (nth c (long k) nil)
                                              (clojure.core/get c k))))
-                                       (nav/source src ctx)
-                                       full)
+                                       (nav/source-at src root ctx)
+                                       (if v3? path wrapped-path))
                                (catch Exception e
                                  ;; Almost always a blob written before the
                                  ;; store became navigable. Stores mix freely
                                  ;; on read, so this is a per-key condition
                                  ;; rather than a store-level one.
-                                 (throw (ex-info
-                                         (str "Cannot navigate the value at key "
-                                              (pr-str (decode-key kf kb))
-                                              ". It was most likely written "
-                                              "before this store was navigable; "
-                                              "stringref blobs cannot be "
-                                              "navigated. Rewrite the key, or "
-                                              "use scan, which decodes.")
-                                         {:type :konserve-lmdb/unnavigable-value
-                                          :key (decode-key kf kb)} e))))]
+                                 (unnavigable-value! (decode-key kf kb) e)))]
                      (if cur (nav/value cur) not-found)))))))
 
 ;;; Folding
@@ -1323,12 +1537,12 @@
 ;;; value on a miss; `find-field` below is `bytesEqualAt` and `skipFrom` doing
 ;;; exactly that. Measured over 20k 124-byte rows, one field, ONE RUN:
 ;;;
-;;;   LMDB cursor floor, nothing read     0.018 us/row
-;;;   a hand-rolled loop, no API at all   0.197
-;;;   fold, :keys? false                  0.187
-;;;   fold, with keys                     0.235-0.259
-;;;   reduce over a project Range         0.430
-;;;   project, into []                    0.486
+;;;   LMDB cursor floor, nothing read     0.023 us/row
+;;;   a hand-rolled loop, no API at all   0.116
+;;;   fold, :keys? false                  0.130
+;;;   fold, with keys                     0.216-0.235
+;;;   reduce over a project Range         0.439
+;;;   project, into []                    0.461
 ;;;   SQLite JSONB, same query           ~0.100   (reference, separate run)
 ;;;   Postgres JSONB                     ~0.130   (reference, separate run)
 ;;;
@@ -1345,11 +1559,18 @@
 ;;;   -- it is a String, a vector and a boxed Long that have to exist. Hence
 ;;;   `:keys? false`, which is not a micro-optimisation.
 ;;;
-;;;   THE ENVELOPE, worth about 0.06. Reaching `:value` means skipping the whole
-;;;   `:meta` map, on every row. The same loop over a BARE value runs at 0.088
-;;;   us/row -- faster than SQLite. Within one blob one of the two accesses must
-;;;   skip the other, so only splitting metadata out of the value makes both
-;;;   O(1); see doc/plan-split-meta.md.
+;;; THE ENVELOPE IS GONE. It used to cost about 0.06 us/row: reaching `:value`
+;;; meant skipping the whole `:meta` map, on every row, because within one CBOR
+;;; map one of the two accesses must walk past the other. The v3 layout puts the
+;;; metadata's LENGTH in front instead, so both are constant-time from one key
+;;; -- see `split-tag`. Measured in isolation over the same rows, one field:
+;;; 0.163 us/row through the v2 envelope against 0.091 through v3, where 0.086
+;;; is what a bare value with no metadata at all reaches.
+;;;
+;;; What remains above SQLite is the USER KEY, at 0.05-0.07 us/row, and it is
+;;; not reducible: a String, a vector and a boxed Long have to exist for the
+;;; caller to be handed one. That is what `:keys? false` is for, and it is why
+;;; it is not a micro-optimisation.
 
 (defn- find-field
   "Offset of the value for `probe` in the map at `off`, or -1.
@@ -1381,7 +1602,8 @@
         (if (= k i) p (recur (inc k) (.skipFrom r p)))))))
 
 (defn- walk-path
-  "Offset of the value at the end of `steps`, or -1 if any step is absent.
+  "Offset of the value at the end of `steps` from `root`, or -1 if any step is
+   absent.
 
    `steps` is the path already COMPILED into an object array: probe bytes for a
    key step, a boxed Long for an index step. Encoding a path's keys per row
@@ -1393,9 +1615,9 @@
    checks, and asking `bytes?` is a class lookup plus a component-type
    comparison; both run per step per row, and neither is needed when the shape
    of the path is known before the scan starts."
-  ^long [^Reader r ^objects probes ^longs idxs]
+  ^long [^Reader r ^long root ^objects probes ^longs idxs]
   (let [n (alength probes)]
-    (loop [i 0 off 0]
+    (loop [i 0 off root]
       (if (or (neg? off) (= i n))
         off
         (let [p (aget probes i)]
@@ -1425,9 +1647,13 @@
    Returns `[acc n last-key done?]`. `done?` means the range is exhausted --
    either the cursor ran out, the bound was crossed, or `step` reduced.
 
-   `step` is `(fn [acc key-bytes dv arena])` and runs INSIDE the transaction,
-   which is the whole point: the row is still mapped, so it can be read without
-   being copied out first. It may return a `reduced`.
+   `step` is `(fn [acc key-bytes kv dv arena])` and runs INSIDE the
+   transaction, which is the whole point: the row is still mapped, so it can be
+   read without being copied out first. It may return a `reduced`.
+
+   `key-bytes` is nil unless something asked for it; `kv` is the cursor's key
+   slot, still valid here, so a step needing the key only on a FAILURE path can
+   copy it there and pay nothing per row.
 
    ONE SHORT TRANSACTION PER CHUNK, for the reason `n/scan-chunk` gives: a scan
    holding a single long-lived read transaction pins LMDB's freelist, so GC's
@@ -1493,7 +1719,7 @@
                       (and key-pred (not (key-pred kb)))
                       (recur acc n false)
                       :else
-                      (let [r (step acc kb dv ar)]
+                      (let [r (step acc kb kv dv ar)]
                         (if (reduced? r)
                           [@r n nil true]
                           (recur r (inc n) false))))))))))))))
@@ -1515,9 +1741,10 @@
    WHY THIS IS NOT `(reduce f init (project ...))`. A Range yields
    `[user-key projected]` pairs, and building them is most of what a projection
    costs -- a decoded key, a boxed value and a pair vector per row, none of
-   which an aggregate keeps. Measured over 20k 124-byte rows in one run: 0.486
-   us/row into a vector, 0.430 reducing the same Range, 0.187 through this.
-   SQLite's JSONB answers the same query at about 0.100.
+   which an aggregate keeps. Measured over 20k rows in one run: 0.461 us/row
+   into a vector, 0.439 reducing the same Range, 0.130 through this with
+   `:keys? false`. SQLite's JSONB answers the same query at about 0.100 and
+   Postgres at about 0.130.
 
    See the section comment above for where the rest goes. It is not the codec:
    it is the user key, which is why `:keys? false` exists, and the konserve
@@ -1563,9 +1790,18 @@
              ;; starts, so the only per-row work is comparing bytes.
              ;; See `walk-path` for why the two step kinds live in separate
              ;; arrays rather than one of mixed type.
-             full (into [:value] path)
-             probes (object-array (map #(when-not (integer? %) (boring/encode % opts)) full))
-             idxs (long-array (map #(if (integer? %) (long %) 0) full))
+             ;;
+             ;; TWO COMPILED PATHS, because the layout is a per-blob fact. On a
+             ;; v3 blob the value is its own item at a stated offset, so the
+             ;; user's path is walked verbatim from there. On a v2 blob it is
+             ;; nested under `:value`, so the path gains a step -- and that step
+             ;; is the one that walks past the whole metadata map, on every row.
+             compile-path (fn [steps]
+                            [(object-array (map #(when-not (integer? %)
+                                                   (boring/encode % opts)) steps))
+                             (long-array (map #(if (integer? %) (long %) 0) steps))])
+             [probes idxs] (compile-path (vec path))
+             [w-probes w-idxs] (compile-path (into [:value] path))
              [start end] (range-bounds spec)
              end (or end reserved-lower-bound)
              ;; `store-key->user-key` directly rather than `decode-key`, which
@@ -1589,7 +1825,7 @@
              ;; against bytes the previous row left behind and decodes to a
              ;; plausible wrong value instead of raising. boring grew the
              ;; overload for this; see its Reader.reset(byte[], int).
-             read-row (fn [dv ar]
+             read-row (fn [kv dv ar]
                         (let [size (n/mdb-val-size dv)]
                           ;; An ABSENT field is `not-found`, not an error: a
                           ;; scan over heterogeneous documents is the normal
@@ -1602,13 +1838,41 @@
                                   (.reset r buf (int (n/copy-mdb-val! dv buf)))
                                   (.reset r ^ByteSource
                                           (SegmentSource. (second (n/read-mdb-val-segment dv ar)))))
-                                (let [off (walk-path r probes idxs)]
-                                  (if (neg? off) not-found (.readFrom r off)))))))
+                                ;; The layout is read off the blob, one byte,
+                                ;; rather than assumed from the store: a store
+                                ;; holds a mix of v2 and v3 indefinitely and no
+                                ;; migration is needed to READ one.
+                                (let [v3? (= split-tag (.byteAt r 0))
+                                      root (if v3? (+ split-header-size (.u32At r 1)) 0)]
+                                  ;; A STRINGREF ITEM MISSES RATHER THAN RAISES:
+                                  ;; the probe bytes never match, every field
+                                  ;; reports absent, and the fold returns
+                                  ;; `not-found` for documents that have the
+                                  ;; field. So it is tested for. See
+                                  ;; `stringref-wrapped?`.
+                                  (when (and (= 0xD9 (.byteAt r root))
+                                             (= 0x01 (.byteAt r (+ root 1)))
+                                             (= 0x00 (.byteAt r (+ root 2))))
+                                    ;; The key is copied HERE, on the failure
+                                    ;; path only. Naming the offending row then
+                                    ;; costs nothing per row -- and `kb` is nil
+                                    ;; under `:keys? false`, so decoding it
+                                    ;; would have raised an NPE in place of a
+                                    ;; typed error.
+                                    (unnavigable-value!
+                                     (kk/store-key->user-key (n/read-mdb-val kv)) nil))
+                                  (let [off (if v3?
+                                              (walk-path r root probes idxs)
+                                              (walk-path r 0 w-probes w-idxs))]
+                                    (if (neg? off) not-found (.readFrom r off))))))))
              ;; Two step functions rather than one branching on `keys?` per row.
+             ;; Both need the key bytes now: an unnavigable row names its key,
+             ;; and a fold with `:keys? false` still has to say WHICH row it
+             ;; could not read.
              step (if keys?
-                    (fn [acc kb dv ar]
-                      (f acc (kk/store-key->user-key kb) (read-row dv ar)))
-                    (fn [acc _kb dv ar] (f acc (read-row dv ar))))]
+                    (fn [acc kb kv dv ar]
+                      (f acc (kk/store-key->user-key kb) (read-row kv dv ar)))
+                    (fn [acc _kb kv dv ar] (f acc (read-row kv dv ar))))]
          (loop [s start, e end, acc init, remaining (or (:limit spec) Long/MAX_VALUE)]
            (if-not (pos? (long remaining))
              acc

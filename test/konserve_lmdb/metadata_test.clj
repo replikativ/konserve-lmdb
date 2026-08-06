@@ -197,23 +197,86 @@
                  (:last-write (get by-key key)))
               (str ":last-write of the NEWEST version at " key)))))))
 
-;;; The blob really is being navigated, not decoded
+;;; The layout itself
 
-(deftest meta-is-the-first-key-on-the-wire
-  (testing "the whole fast path rests on this: the envelope is a two-entry
-            array-map and boring preserves insertion order, so navigation
-            reaches :meta WITHOUT skipping the value. If a future change
-            reorders the envelope the reads stay correct but silently become
-            O(document) again, which no other test would notice."
+(deftest v3-blob-is-a-header-then-two-items
+  (testing "the whole design in one assertion. A v3 blob is
+            `<0x1C><meta-len:u32><meta item><value item>`, so BOTH items are
+            reachable in constant time -- which a two-entry CBOR map cannot do,
+            because one entry always has to be walked past to reach the other.
+
+            This replaces `meta-is-the-first-key-on-the-wire`, which pinned the
+            v2 luck that `:meta` happened to be written first."
     (with-store [store :navigable? true]
       (k/assoc store :a {:big (vec (range 5000))} {:sync? true})
       (let [bs (#'s/current-value-bytes store :a)
-            ;; Stringref off, which is what a navigable store writes -- the
-            ;; standalone encoding would open with the stringref namespace tag
-            ;; (d9 0100) that a navigable blob does not carry.
-            head (boring/encode :meta (assoc (#'s/boring-opts store) :stringref false))
-            n (alength ^bytes head)]
-        (is (= 0xa2 (bit-and (aget ^bytes bs 0) 0xff))
-            "the blob opens with a two-entry map head")
-        (is (= (seq head) (seq (java.util.Arrays/copyOfRange ^bytes bs 1 (inc n))))
-            "and its FIRST entry, immediately after that head, is :meta")))))
+            opts (assoc (#'s/boring-opts store) :stringref false)
+            ml (bit-or (bit-shift-left (bit-and (aget ^bytes bs 1) 0xff) 24)
+                       (bit-shift-left (bit-and (aget ^bytes bs 2) 0xff) 16)
+                       (bit-shift-left (bit-and (aget ^bytes bs 3) 0xff) 8)
+                       (bit-and (aget ^bytes bs 4) 0xff))]
+        (is (= 0x1C (bit-and (aget ^bytes bs 0) 0xff))
+            "opens with the reserved CBOR initial byte, not a map head")
+        (is (= (k/get-meta store :a nil {:sync? true})
+               (boring/decode-at bs 5 opts))
+            "the metadata is one whole item at a fixed offset")
+        (is (= {:big (vec (range 5000))}
+               (boring/decode-at bs (+ 5 ml) opts))
+            "and the value is one whole item at the offset the header states")
+        (is (= (alength ^bytes bs) (+ 5 ml (alength ^bytes (boring/encode {:big (vec (range 5000))} opts))))
+            "with nothing between or after them")))))
+
+(deftest v3-tag-cannot-collide-with-a-stored-value
+  (testing "0x1C is major type 0 with additional information 28, which RFC 8949
+            RESERVES -- so it cannot begin any well-formed CBOR item, and no
+            bare value a user stores can be mistaken for a v3 header. This is
+            what `legacy-map-tag` could not offer: that one rests on `a konserve
+            value is always a map`, which a bare-value layout would retire."
+    (with-store [store :navigable? true]
+      ;; 12 is the value that WOULD collide under the legacy discriminator,
+      ;; which reads byte 0 == 0x0C. Indexed keys, because a map is not an
+      ;; order-encodable key component.
+      (doseq [[i v] (map-indexed vector
+                                 [12 0 255 -1 "x" :k [] {} nil true
+                                  (vec (range 100)) {:a 1}])]
+        (k/assoc store [:v i] v {:sync? true})
+        (is (= v (k/get store [:v i] nil {:sync? true}))
+            (str "round trip " (pr-str v))))
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (boring/decode (byte-array [0x1C 0x00 0x00 0x00 0x00])))
+          "and boring itself refuses the byte as an item"))))
+
+;;; Blobs that cannot be navigated
+
+(deftest unnavigable-values-are-named-not-skipped
+  (testing "a stringref blob MISSES rather than raises under navigation: the
+            probe bytes never match, so every field reports absent and a
+            projection quietly returns not-found for a document that has the
+            field. Both `project` and `fold` therefore test for the wrapper
+            instead of catching an exception.
+
+            `fold` never raised on this at all before -- it returned the
+            not-found value, which is the failure mode this codebase treats as
+            worse than an error."
+    (let [path (tmp-path)]
+      (try
+        (let [old (s/connect-store path :navigable? false)]
+          (k/assoc old :old {:v 1} {:sync? true})
+          (s/release-store old))
+        (let [store (s/connect-store path :navigable? true)]
+          (try
+            (k/assoc store :new {:v 2} {:sync? true})
+            (is (= {:v 1} (k/get store :old nil {:sync? true}))
+                "the unnavigable blob still DECODES -- only navigation is refused")
+            (doseq [[label f] [["project" #(doall (s/project store {} [:v]))]
+                               ["fold"    #(s/fold store {} [:v] (fn [a _ _] a) 0)]
+                               ["fold, :keys? false"
+                                #(s/fold store {:keys? false} [:v] (fn [a _] a) 0)]]]
+              (let [e (try (f) nil (catch Exception e e))]
+                (is (some? e) (str label " must refuse"))
+                (is (= :konserve-lmdb/unnavigable-value (:type (ex-data e)))
+                    (str label " raises a TYPED error, not an NPE"))
+                (is (= :old (:key (ex-data e)))
+                    (str label " names which key"))))
+            (finally (s/release-store store))))
+        (finally (delete-dir (File. ^String path)))))))

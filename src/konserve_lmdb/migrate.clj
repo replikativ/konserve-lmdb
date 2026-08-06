@@ -27,27 +27,46 @@
   (nil? (n/lmdb-get env s/format-marker-key)))
 
 (defn- convert-value
-  "Re-encode a v1 blob with boring, or pass a boring blob through untouched.
+  "Re-encode a stored blob into the TARGET's format.
 
-   A v1 store can already hold a mix: this backend wrote boring values before it
-   changed its keys, and byte-0 dispatch let both coexist. So the value side is
-   per blob here too."
-  ^bytes [^bytes vb type-handlers registry]
-  (if (= 0x0C (bit-and (aget vb 0) 0xff))
-    (boring/encode (if type-handlers
-                     (buf/decode-with-registry type-handlers vb)
-                     (buf/decode vb))
-                   {:registry (or registry (boring/tag-registry))})
-    vb))
+   A v1 store can already hold a mix: this backend wrote boring values before
+   it changed its keys, and byte-0 dispatch let both coexist. So the value side
+   is per blob here too.
+
+   THE TARGET'S FORMAT, NOT MERELY \"boring\". This used to pass a boring blob
+   through untouched, which silently disagreed with the marker in two ways: a
+   store migrated as navigable still held stringref blobs, which cannot be
+   navigated, so `project` refused per key with a message about an encoding the
+   caller never chose; and the entries stayed in the v2 envelope, where
+   reaching the value walks past the whole metadata map on every read. Rewriting
+   is the one chance to fix both, and a migration is already rewriting
+   everything.
+
+   A blob with no konserve wrapper -- one the Direct API wrote -- is passed
+   through unchanged. It has no metadata to relayout, and refusing it would
+   make a store that works today unmigratable."
+  ^bytes [^bytes vb type-handlers registry navigable?]
+  (let [data (if (= 0x0C (bit-and (aget vb 0) 0xff))
+               (if type-handlers
+                 (buf/decode-with-registry type-handlers vb)
+                 (buf/decode vb))
+               (boring/decode vb {:registry (or registry (boring/tag-registry))}))]
+    (if (and (map? data) (contains? data :meta))
+      (s/encode-entry {:registry registry :navigable? navigable?}
+                      (:meta data) (:value data))
+      vb)))
 
 (defn migrate-store!
-  "Copy the v1 store at `from-path` to a new v2 store at `to-path`.
+  "Copy the v1 store at `from-path` to a new store at `to-path`.
 
    Options:
      :type-handlers -- buffer handler registry, for custom types in v1 blobs
      :registry      -- boring registry, for writing those types back out
      :batch-size    -- entries per write transaction (default 10 000)
      :versioned?    -- create the target as a versioned store (default false)
+     :navigable?    -- create the target as navigable (default true, as for a
+                       new store). Migration is the one chance to change this
+                       without rewriting every blob a second time.
      :progress-fn   -- called with the running entry count after each batch
 
    Returns `{:entries n :verified true}`. Leaves the source untouched: swap and
@@ -58,8 +77,8 @@
    and a decode failure aborts loudly rather than silently writing an
    UnknownRecord in place of the real value."
   [from-path to-path & {:keys [type-handlers registry batch-size progress-fn
-                               versioned?]
-                        :or {batch-size 10000}}]
+                               versioned? navigable?]
+                        :or {batch-size 10000 navigable? true}}]
   (when (.exists (File. ^String to-path))
     (throw (ex-info (str "Target " to-path " already exists. Migration writes a "
                          "NEW store; point it at a fresh path.")
@@ -80,12 +99,19 @@
         (try
           ;; The marker goes in FIRST, so an interrupted run leaves an obviously
           ;; incomplete v2 store rather than an ambiguous one.
-          ;; :versioned? must be written explicitly. Omitting it made every
-          ;; migrated store reopen as unversioned regardless of intent, since
-          ;; detect-format! reads the flag from the marker.
+          ;; EVERY FLAG detect-format! READS MUST BE WRITTEN HERE. It takes
+          ;; them from the marker and nowhere else, so an omitted one is not a
+          ;; default -- it is nil, and `(boolean nil)` is false.
+          ;;
+          ;; :versioned? was omitted once and every migrated store reopened
+          ;; unversioned regardless of intent. :navigable? had the same defect:
+          ;; a migrated store opened UNNAVIGABLE, so `project` and `fold`
+          ;; refused on it with a message about stringref that had nothing to
+          ;; do with what actually went wrong.
           (n/lmdb-put dst s/format-marker-key
                       (boring/encode {:format-version s/current-format-version
-                                      :versioned? (boolean versioned?)}))
+                                      :versioned? (boolean versioned?)
+                                      :navigable? (boolean navigable?)}))
           ;; STREAMED, one chunk at a time. `lmdb-keys` would materialise every
           ;; key in the store into a single vector -- and again for the
           ;; verification pass -- while also allocating from the env's arena,
@@ -99,7 +125,7 @@
                       total
                       (let [pairs (mapv (fn [[^bytes kb ^bytes vb]]
                                           [(kk/store-key (buf/decode kb))
-                                           (convert-value vb type-handlers registry)])
+                                           (convert-value vb type-handlers registry navigable?)])
                                         batch)
                             total' (+ total (count pairs))]
                         (n/lmdb-multi-put dst pairs)
