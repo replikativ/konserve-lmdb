@@ -983,7 +983,7 @@
     (let [txn-ptr (with-pooled-ptr [holder env]
                     (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
                     (mem/read-address holder 0))
-            consumed? (volatile! false)]
+          consumed? (volatile! false)]
       (do
         ;; Use confined arena for data - freed when scope exits
         (with-open [scratch (Arena/ofConfined)]
@@ -1010,27 +1010,27 @@
     ;; need stable memory across the cursor loop, which a confined arena scoped
     ;; to the whole loop provides.
     (with-open [^Arena scratch (Arena/ofConfined)]
-     (let [arena scratch
-           txn-ptr-holder (mem/alloc-instance ::mem/pointer arena)]
-      (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY txn-ptr-holder) "mdb_txn_begin")
-      (let [txn-ptr (mem/read-address txn-ptr-holder 0)]
-        (try
-          (let [cursor-holder (mem/alloc-instance ::mem/pointer arena)]
-            (check-rc (mdb-cursor-open txn-ptr dbi cursor-holder) "mdb_cursor_open")
-            (let [cursor-ptr (mem/read-address cursor-holder 0)
-                  key-val (mem/alloc-instance MDB_val arena)
-                  data-val (mem/alloc-instance MDB_val arena)]
-              (try
-                (loop [keys []
-                       op MDB_FIRST]
-                  (let [rc (mdb-cursor-get cursor-ptr key-val data-val op)]
-                    (if (zero? rc)
-                      (recur (conj keys (read-mdb-val key-val)) MDB_NEXT)
-                      keys)))
-                (finally
-                  (mdb-cursor-close cursor-ptr)))))
-          (finally
-            (mdb-txn-abort txn-ptr))))))))
+      (let [arena scratch
+            txn-ptr-holder (mem/alloc-instance ::mem/pointer arena)]
+        (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY txn-ptr-holder) "mdb_txn_begin")
+        (let [txn-ptr (mem/read-address txn-ptr-holder 0)]
+          (try
+            (let [cursor-holder (mem/alloc-instance ::mem/pointer arena)]
+              (check-rc (mdb-cursor-open txn-ptr dbi cursor-holder) "mdb_cursor_open")
+              (let [cursor-ptr (mem/read-address cursor-holder 0)
+                    key-val (mem/alloc-instance MDB_val arena)
+                    data-val (mem/alloc-instance MDB_val arena)]
+                (try
+                  (loop [keys []
+                         op MDB_FIRST]
+                    (let [rc (mdb-cursor-get cursor-ptr key-val data-val op)]
+                      (if (zero? rc)
+                        (recur (conj keys (read-mdb-val key-val)) MDB_NEXT)
+                        keys)))
+                  (finally
+                    (mdb-cursor-close cursor-ptr)))))
+            (finally
+              (mdb-txn-abort txn-ptr))))))))
 
 (defn lmdb-multi-get
   "Get multiple values by keys. Returns map of key-bytes -> val-bytes.
@@ -1067,7 +1067,7 @@
       (let [txn-ptr (with-pooled-ptr [holder env]
                       (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
                       (mem/read-address holder 0))
-              consumed? (volatile! false)]
+            consumed? (volatile! false)]
         (do
           ;; Use confined arena for all key/value data in this batch - freed when scope exits
           (with-open [scratch (Arena/ofConfined)]
@@ -1094,7 +1094,7 @@
       (let [txn-ptr (with-pooled-ptr [holder env]
                       (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
                       (mem/read-address holder 0))
-              consumed? (volatile! false)]
+            consumed? (volatile! false)]
         (do
           ;; Use confined arena for all key data in this batch - freed when scope exits
           (with-open [scratch (Arena/ofConfined)]

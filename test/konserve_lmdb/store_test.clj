@@ -296,8 +296,7 @@
   (testing "per BLOB, not per store -- switching the encoding needs no
             migration, exactly konserve's own model. A store holds a mix
             indefinitely and every read looks at the byte in front of it."
-    (let [path (str "/tmp/klmdb-mixed-" (UUID/randomUUID))
-          ]
+    (let [path (str "/tmp/klmdb-mixed-" (UUID/randomUUID))]
       (try
         ;; The legacy blob is written at the BYTE level rather than through a
         ;; write-side option, because there no longer is one -- and asserting on

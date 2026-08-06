@@ -857,7 +857,7 @@
               ;; decode.
               handlers (or type-handlers (buf/create-handler-registry [] {}))
               {:keys [key-format versioned? navigable?]}
-          (detect-format! env path format versioned? navigable?)]
+              (detect-format! env path format versioned? navigable?)]
           ;; locks is always nil - we use LMDB transactions for atomicity
           ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
           (let [store (->LMDBStore env path nil (atom {}) handlers registry index
@@ -1063,30 +1063,30 @@
       ;; optimisation for correctness.
       (reduce f init (seq this))
       (let [{:keys [chunk-size reverse?]} opts]
-      (loop [o opts acc init]
-        (let [batch (n/scan-chunk env (assoc o :limit chunk-size))]
-          (if (empty? batch)
-            acc
+        (loop [o opts acc init]
+          (let [batch (n/scan-chunk env (assoc o :limit chunk-size))]
+            (if (empty? batch)
+              acc
             ;; Hand-rolled inner loop because clojure.core/reduce UNWRAPS a
             ;; `reduced`, which would lose the stop signal between chunks and
             ;; quietly keep scanning.
-            (let [[acc' done?]
-                  (loop [items (seq batch) acc acc]
-                    (if-not items
-                      [acc false]
-                      (let [r (f acc (decode-entry (first items)))]
-                        (if (reduced? r)
-                          [@r true]
-                          (recur (next items) r)))))]
-              (cond
-                done?                        acc'
-                (< (count batch) chunk-size) acc'
-                :else
-                (let [last-key (first (peek batch))]
-                  (recur (if reverse?
-                           (assoc o :end last-key)
-                           (assoc o :start (n/key-successor last-key)))
-                         acc'))))))))))
+              (let [[acc' done?]
+                    (loop [items (seq batch) acc acc]
+                      (if-not items
+                        [acc false]
+                        (let [r (f acc (decode-entry (first items)))]
+                          (if (reduced? r)
+                            [@r true]
+                            (recur (next items) r)))))]
+                (cond
+                  done?                        acc'
+                  (< (count batch) chunk-size) acc'
+                  :else
+                  (let [last-key (first (peek batch))]
+                    (recur (if reverse?
+                             (assoc o :end last-key)
+                             (assoc o :start (n/key-successor last-key)))
+                           acc'))))))))))
 
   ;; Counted because `count` on an otherwise collection-like thing throwing
   ;; UnsupportedOperationException is a papercut on undamaged data -- the same
@@ -1100,16 +1100,16 @@
     (if (:dedupe? opts)
       (count (seq this))
       (let [{:keys [chunk-size reverse?]} opts]
-      (loop [o (assoc opts :values? false) n 0]
-        (let [batch (n/scan-chunk env (assoc o :limit chunk-size))
-              n' (+ n (count batch))]
-          (if (< (count batch) chunk-size)
-            n'
-            (let [last-key (first (peek batch))]
-              (recur (if reverse?
-                       (assoc o :end last-key)
-                       (assoc o :start (n/key-successor last-key)))
-                     n'))))))))
+        (loop [o (assoc opts :values? false) n 0]
+          (let [batch (n/scan-chunk env (assoc o :limit chunk-size))
+                n' (+ n (count batch))]
+            (if (< (count batch) chunk-size)
+              n'
+              (let [last-key (first (peek batch))]
+                (recur (if reverse?
+                         (assoc o :end last-key)
+                         (assoc o :start (n/key-successor last-key)))
+                       n'))))))))
 
   clojure.lang.Sequential
 
@@ -1121,45 +1121,45 @@
 (defn- make-range
   ([store spec values? decode-entry what] (make-range store spec values? decode-entry what nil))
   ([^LMDBStore store spec values? decode-entry what row-fn]
-  (assert-ordered! store what)
-  (validate-spec! spec)
-  (let [[start end] (range-bounds spec)
+   (assert-ordered! store what)
+   (validate-spec! spec)
+   (let [[start end] (range-bounds spec)
         ;; An unbounded scan stops BEFORE the reserved space rather than
         ;; filtering per entry -- see `reserved-lower-bound`.
-        end (or end reserved-lower-bound)
-        kf (:key-format store)
+         end (or end reserved-lower-bound)
+         kf (:key-format store)
         ;; Pushed down to the cursor: a key the predicate rejects never has its
         ;; value copied out of the mapping, let alone decoded.
-        key-pred (when-let [kp (:key-pred spec)]
-                   (fn [kb] (kp (decode-key kf kb))))
-        versioned? (boolean (:versioned? store))
+         key-pred (when-let [kp (:key-pred spec)]
+                    (fn [kb] (kp (decode-key kf kb))))
+         versioned? (boolean (:versioned? store))
         ;; A VERSIONED RANGE KEEPS THE COPYING PATH. `dedupe-versions` groups
         ;; raw rows by key and inspects them for tombstones after the chunk has
         ;; been read, which a row-fn -- running inside the transaction, before
         ;; dedupe can see the group -- cannot serve. The zero-copy win is on
         ;; large blobs; buying it here would mean moving dedupe into the
         ;; transaction for no measured gain.
-        rf (when-not versioned? row-fn)
+         rf (when-not versioned? row-fn)
         ;; When the row-fn is declined, the SAME function still has to run --
         ;; just later, against the copied bytes. Without this a versioned
         ;; `project` would hand back raw blobs where every other store returns
         ;; projected values.
-        decode-entry (if (and row-fn (nil? rf))
-                       (fn [[kb vb]] (decode-entry [kb (row-fn kb vb)]))
-                       decode-entry)
-        r (->Range (:env store)
-                   (cond-> {:start start :end end
+         decode-entry (if (and row-fn (nil? rf))
+                        (fn [[kb vb]] (decode-entry [kb (row-fn kb vb)]))
+                        decode-entry)
+         r (->Range (:env store)
+                    (cond-> {:start start :end end
                     ;; Versioned key-only scans must still read values: a
                     ;; tombstone IS a zero-length value, and there is no way to
                     ;; tell "deleted" from "not requested" without looking.
-                    :values? (or values? versioned?)
-                    :dedupe? versioned?
-                    :reverse? (boolean (:reverse? spec))
-                    :key-pred key-pred
-                    :chunk-size (:chunk-size spec default-chunk-size)}
-                     rf (assoc :row-fn rf))
-                   decode-entry)]
-    (if-let [n (:limit spec)] (take n r) r))))
+                             :values? (or values? versioned?)
+                             :dedupe? versioned?
+                             :reverse? (boolean (:reverse? spec))
+                             :key-pred key-pred
+                             :chunk-size (:chunk-size spec default-chunk-size)}
+                      rf (assoc :row-fn rf))
+                    decode-entry)]
+     (if-let [n (:limit spec)] (take n r) r))))
 
 (defn scan
   "Ordered `[user-key value]` pairs over a range.
