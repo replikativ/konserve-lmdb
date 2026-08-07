@@ -1597,20 +1597,18 @@
                    (let [split? (split? src)
                          root (if split? (value-offset src) 0)
                          cur (try
-                               (reduce (fn [c k]
-                                         ;; PLAIN `get` FOR EVERY STEP. This used
-                                         ;; `nth` for integers, because boring's
-                                         ;; Cursor once answered `get` with an
-                                         ;; integer index as nil on an array. It
-                                         ;; no longer does -- and the workaround
-                                         ;; had become the bug: `nth` on a MAP
-                                         ;; reported a present integer key
-                                         ;; absent, so `[1]` into `{0 "a" 1 "b"}`
-                                         ;; returned nil where boring's own
-                                         ;; cursor returns "b".
-                                         (when c (clojure.core/get c k)))
-                                       (nav/source-at src root ctx)
-                                       (if split? path wrapped-path))
+                               ;; `nav/walk`, not a hand-rolled reduce over
+                               ;; `get`. It is the same answers -- boring pins
+                               ;; that -- without an intermediate cursor per
+                               ;; step, and it CONSULTS THE INDEX at every step,
+                               ;; which nothing written here could do.
+                               ;;
+                               ;; This namespace has now had two different
+                               ;; walkers of its own, and both got an integer
+                               ;; step wrong in different directions. Borrowing
+                               ;; boring's is how that stops recurring.
+                               (nav/walk (nav/source-at src root ctx)
+                                         (if split? path wrapped-path))
                                (catch Exception e
                                  ;; Almost always a blob written before the
                                  ;; store became navigable. Stores mix freely
