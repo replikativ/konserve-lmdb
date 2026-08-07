@@ -1,0 +1,85 @@
+konserve-lmdb benchmark baseline
+  captured    20260807T215652Z
+  konserve-lmdb edd44c9
+  boring        d134a2e
+  jvm           java version "25.0.1" 2025-10-21 LTS
+  loadavg       4.50 4.33 4.70
+  cpus          8
+
+==============================================================
+store benchmark (put/get/batch vs native FFI and datalevin)
+==============================================================
+
+╔══════════════════════════════════════════════════════════════════════╗
+║                    konserve-lmdb Benchmark Suite                     ║
+╚══════════════════════════════════════════════════════════════════════╝
+
+Entries: 2000, Value size: ~50 bytes (map with UUID, timestamp, counter)
+
+Warming up JIT...
+
+Running benchmarks (this may take a few minutes)...
+
+=== Single Put Operations ===
+  Benchmarking native put...
+  Benchmarking direct put...
+  Benchmarking konserve put...
+  Benchmarking datalevin put...
+
+=== Single Get Operations ===
+  Benchmarking native get...
+  Benchmarking direct get...
+  Benchmarking konserve get...
+  Benchmarking datalevin get...
+
+=== Batch Put Operations (single transaction) ===
+  Benchmarking native batch...
+  Benchmarking direct multi-put...
+  Benchmarking konserve multi-assoc...
+  Benchmarking datalevin batch...
+
+
+╔══════════════════════════════════════════════════════════════════════╗
+║                           RESULTS (ops/sec)                          ║
+╠══════════════════════════════════════════════════════════════════════╣
+
+| Operation            |     Native |     Direct |   Konserve |  Datalevin |
+|----------------------|------------|------------|------------|------------|
+| Single Put           |     179.6K |     150.5K |      54.1K |     104.9K |
+| Single Get           |     467.4K |     394.7K |     252.8K |     283.3K |
+| Batch Put            |     965.8K |     733.8K |      77.4K |     320.6K |
+
+Legend:
+  Native    - Raw LMDB FFI calls (baseline)
+  Direct    - store/put, store/get (no metadata, fastest API)
+  Konserve  - k/assoc, k/get (full konserve compatibility)
+  Datalevin - Raw KV API for comparison
+
+Notes:
+  - Direct API is designed for high-performance use cases (e.g., datahike)
+  - Konserve API adds metadata tracking (~1-2µs overhead per operation)
+  - All times measured with criterium for statistical accuracy
+
+
+==============================================================
+projection profile (boring.nav vs decode-then-get-in)
+==============================================================
+
+konserve-lmdb projection profile
+  jvm 25.0.1  cpus 8
+  load unavailable   governor powersave
+  project = boring.nav, no materialisation | scan+get = decode then get-in
+
+  blob B   blobs  idx? | deep prj deep scn  speedup | shal prj shal scn  speedup |  alloc P  alloc S    less
+     216    4000     - |    32.90    26.22    0.80x |     7.65    18.49    2.42x |      6.6     15.0    2.3x
+     298    4000     - |     7.00    25.25    3.61x |     6.60    20.89    3.16x |      6.6     19.3    2.9x
+     704    2000     - |     2.78    19.62    7.06x |     1.96    14.13    7.22x |      3.2     14.5    4.5x
+    2660    1000     - |     2.96    23.51    7.95x |     1.27    26.60   20.93x |      1.6     19.9   12.3x
+   12458     400     - |     1.08    40.29   37.27x |     0.42    38.65   91.79x |      0.7     30.5   46.9x
+   12524     400   idx |     3.47    43.02   12.39x |     1.22    44.67   36.48x |      1.6     30.6   18.8x
+   61334     100     - |     0.19    51.51  269.09x |     0.13    50.58  386.08x |      0.2     34.9  205.5x
+   61611     100   idx |     0.43    49.65  115.59x |     0.34    50.52  146.72x |      0.4     34.9   81.5x
+
+ms per full pass; alloc in MB per pass. Correctness asserted at every size.
+Projection LOSES below ~216 B: fixed per-blob cost dominates and
+there is nothing worth skipping.
