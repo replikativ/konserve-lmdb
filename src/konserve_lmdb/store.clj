@@ -309,6 +309,23 @@
   {:registry (or (:registry store) (boring/tag-registry))
    :trust-index :trusted})
 
+(def ^:private default-index-min
+  "Containers smaller than this get no index node.
+
+  boring's own default is 16, and that is right for its general case: a node
+  costs about 25 ns to open and a lookup visits only the containers on ONE
+  path, so a low bar buys nodes nobody visits -- measured there, 4097 nodes
+  cost 105 us against 3 us for one.
+
+  It is kept explicit here because the STRIDE this store uses is 1, and the two
+  knobs pull against each other. At stride 1 every entry of an indexed
+  container gets an anchor, so a low `:index-min` would put an anchor on every
+  entry of every small map in the document. Measured on a 32 KB scrape:
+  `:index-min 2` produced 639 nodes and made lookups SLOWER than no index at
+  all, while a threshold that admitted only the root produced one node, +0.18%
+  bytes, and 17.9x."
+  16)
+
 (defn- encode-boring
   "boring bytes for `value`.
 
@@ -357,14 +374,9 @@
   `boring-opts` for why it is viable here at all."
   ^bytes [store value]
   (let [opts (boring-opts store)]
-    (cond
-      (:index store)
-      (boring/encode-indexed value (assoc opts :index (:index store)))
-
-      (:navigable? store)
+    (if (:navigable? store)
       (boring/encode value (assoc opts :stringref false))
-
-      :else (boring/encode value opts))))
+      (boring/encode value opts))))
 
 (defn- store-encode
   "Encode a value. Always boring; the legacy format is read-only now.
@@ -463,7 +475,41 @@
   keyword keys. The blob comes out smaller, 111 B against 124 B on a
   three-field record with standard konserve metadata."
   ^bytes [store meta value]
-  (split-blob (encode-boring store meta) (encode-boring store value)))
+  (let [mb (encode-boring store meta)
+        vb (encode-boring store value)
+        blob (split-blob mb vb)]
+    (if-not (:index store)
+      blob
+      ;; ONE FRAME, OVER THE VALUE, ROOTED AT THE BLOB.
+      ;;
+      ;; Each half used to be encoded with `encode-indexed`, which appends a
+      ;; frame whose offsets are relative to THAT HALF. `nav/source-at` reads
+      ;; the last nine bytes of the WHOLE blob, so it took the value half's
+      ;; back-pointer as blob-absolute, found no frame prefix there, and
+      ;; silently proceeded with no index -- while the bytes were paid for.
+      ;; Measured: `index seen from offset 0` false, the same half standalone
+      ;; true.
+      ;;
+      ;; `build-index` now takes a base, so the index is expressed in the
+      ;; blob's coordinates and sealed at the blob's end. `nav/source-at blob
+      ;; (value-offset blob)` then finds it with no change to boring.nav.
+      ;;
+      ;; The metadata half is deliberately NOT indexed: it is three keys, and
+      ;; `store-decode-meta` reads it as one whole item at a fixed offset
+      ;; rather than navigating into it.
+      (let [opts (assoc (boring-opts store)
+                        :stringref false
+                        :index (:index store)
+                        :index-min (or (:index-min store) default-index-min))
+            vo (+ split-header-size (alength mb))
+            idx (boring/build-index vb opts vo)]
+        (if (nil? idx)
+          blob
+          (let [bos (java.io.ByteArrayOutputStream.)]
+            (.write bos blob)
+            ;; `data-len` is where the frame BEGINS, which is the blob's end.
+            (boring/seal-index! (boring/writer) bos idx (alength ^bytes blob) opts)
+            (.toByteArray bos)))))))
 (defn ^:no-doc encode-entry
   "`store-encode-entry`, for a caller with no connected store.
 
@@ -721,7 +767,7 @@
 ;;; Store record
 
 (defrecord LMDBStore [env ^String path locks write-hooks type-handlers
-                      registry index navigable? key-format versioned?]
+                      registry index index-min navigable? key-format versioned?]
   p/PEDNKeyValueStore
   (-exists? [this key opts]
     (async+sync (:sync? opts) *default-sync-translation*
@@ -1118,8 +1164,8 @@
 
      ;; With NORDAHEAD flag for large datasets:
      (def store (connect-store \"/tmp/big-store\" :flags n/MDB_NORDAHEAD))"
-  [path & {:keys [map-size flags type-handlers registry index navigable? format
-                  versioned?] :as params
+  [path & {:keys [map-size flags type-handlers registry index index-min
+                  navigable? format versioned?] :as params
            :or {map-size +default-map-size+
                 flags 0}}]
   ;; REFUSED, not ignored. This store bypasses DefaultStore entirely and uses
@@ -1170,11 +1216,11 @@
               (detect-format! env path format versioned? navigable?)]
           ;; locks is always nil - we use LMDB transactions for atomicity
           ;; konserve.core's maybe-go-locked will skip locking for lock-free stores
-          (let [store (->LMDBStore env path nil (atom {}) handlers registry index
-                                   ;; An index implies navigability:
-                                   ;; encode-indexed turns stringref off itself,
-                                   ;; and a blob that cannot be navigated has no
-                                   ;; use for one.
+          (let [store (->LMDBStore env path nil (atom {}) handlers registry index index-min
+                                   ;; An index implies navigability: a blob
+                                   ;; that cannot be navigated has no use for
+                                   ;; one, and the index frame is written
+                                   ;; alongside a stringref-free encoding.
                                    (boolean (or navigable? index))
                                    key-format versioned?)]
             ;; Built once and shared, because a context describes the OPTIONS
