@@ -323,10 +323,28 @@
   NAVIGABILITY IS THE EXPENSIVE BIT, NOT THE INDEX. A stringref document cannot
   be navigated at all -- a cursor holds an offset and cannot resolve a
   reference defined earlier in the stream -- so projection requires stringref
-  off whether or not an index is added. Measured on a datom-shaped blob:
-  turning stringref off costs +17.1%; the index frame on top adds only +0.9%
+  off whether or not an index is added. The index frame on top adds only +0.9%
   more, and at 1.4 MB it is +0.1%. The +25% previously attributed to
   `indexing` was almost entirely the stringref loss.
+
+  WHAT NAVIGABILITY COSTS IS SHAPE-DEPENDENT, over a wide range, and this used
+  to quote a single +17.1% from one datom-shaped blob as though it generalised.
+  It does not. The driver is how much STRING REPETITION one blob contains --
+  each value is its own blob here, so a stringref table cannot amortise across
+  entries the way it does in a batch. Measured:
+
+    all-distinct strings, 200        -0.0%
+    a small 3-field record           -7.3%   (stringref LOSES: the namespace
+                                              wrapper costs more than it saves)
+    a medium nested document        +19.9%
+    a 32 KB DOM scrape              +23.9%
+    a 256-datom node                +53.7%
+    300 uniform event maps          +55.4%
+
+  So for record-shaped data navigability is free or better, and for the nested,
+  repetitive documents a document store actually accumulates it is a quarter to
+  a half of the bytes. That is the real price of `project` and
+  `project-reduce`, and it is worth knowing before choosing.
 
   What navigability buys is large: reading one field through `boring.nav`
   against a full decode measured 0.8 us against 19.7 us on an 8 KB blob, and
