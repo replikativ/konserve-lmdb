@@ -1,9 +1,16 @@
 (ns konserve-lmdb.migrate
-  "Migrate a format v1 store to v2.
+  "Migrate a format v1 store to v2. THE ONLY MIGRATION THERE IS.
+
+   v1 is what shipped. v2 is everything this branch added at once --
+   order-preserving keys, the format marker, versioned mode, and the
+   length-prefixed value layout -- so there is one step to run and no chain.
 
    v1 keys are `tag | length | content`, so byte order is (type, length,
    content) -- deterministic, but not the key's order. v2 keys are
    order-preserving, which is what makes range and prefix scans mean anything.
+   v1 values are a `{:meta .. :value ..}` map, where reaching the value walks
+   past the whole metadata map; v2 puts the metadata's length in front, so both
+   are constant-time. See `store/split-tag`.
 
    ## Why this copies rather than migrating in place
 
@@ -37,7 +44,7 @@
    through untouched, which silently disagreed with the marker in two ways: a
    store migrated as navigable still held stringref blobs, which cannot be
    navigated, so `project` refused per key with a message about an encoding the
-   caller never chose; and the entries stayed in the v2 envelope, where
+   caller never chose; and the entries stayed in the envelope layout, where
    reaching the value walks past the whole metadata map on every read. Rewriting
    is the one chance to fix both, and a migration is already rewriting
    everything.
@@ -46,14 +53,15 @@
    through unchanged. It has no metadata to relayout, and refusing it would
    make a store that works today unmigratable."
   ^bytes [^bytes vb type-handlers registry navigable?]
-  (let [data (if (= 0x0C (bit-and (aget vb 0) 0xff))
-               (if type-handlers
-                 (buf/decode-with-registry type-handlers vb)
-                 (buf/decode vb))
-               (boring/decode vb {:registry (or registry (boring/tag-registry))}))]
+  (let [store-like {:registry registry :type-handlers type-handlers
+                    :navigable? navigable?}
+        ;; `s/decode-entry` rather than a dispatch of our own. This carried a
+        ;; two-case copy -- legacy or boring -- which is a thing that goes stale
+        ;; silently the moment the store learns a third case, and it also read
+        ;; boring blobs without the store's own options.
+        data (s/decode-entry store-like vb)]
     (if (and (map? data) (contains? data :meta))
-      (s/encode-entry {:registry registry :navigable? navigable?}
-                      (:meta data) (:value data))
+      (s/encode-entry store-like (:meta data) (:value data))
       vb)))
 
 (defn migrate-store!

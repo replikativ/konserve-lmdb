@@ -73,25 +73,20 @@
 (def ^:const current-format-version
   "The store format a NEW store is created with.
 
-  v3 changed the value layout only -- see `split-tag`. Keys are identical to
-  v2, and the three value layouts are decidable from byte 0, so a v2 store
-  needs no migration: it is opened as-is and new writes simply use the new
-  layout. `compatible-format-versions` is what that permission looks like.
+  THERE ARE ONLY TWO LAYOUTS, not three. v1 is what shipped: buffer-encoded
+  keys and a `{:meta .. :value ..}` map, and it is the only format any released
+  version of this library ever wrote. Everything else -- order-preserving keys,
+  the format marker, versioned mode, and the value layout in `split-tag` --
+  arrived together on the unmerged branch that becomes v2. So there is exactly
+  ONE migration to run, v1 to v2, and no chain.
 
-  The number is still bumped, because a NEW store written by this version must
-  refuse to open under an older library -- an older `store-decode` would meet
-  0x1C and raise `reserved additional-info 28` on every read instead of saying
-  what was actually wrong."
-  3)
-
-(def ^:private compatible-format-versions
-  "Versions this library can open and keep writing to.
-
-  v2 and v3 share a key layout and interoperate per blob, so a v2 store is not
-  migrated on open -- it is used. Its existing entries keep the v2 envelope and
-  read a little slower; anything rewritten gets the v3 layout. Migration is for
-  the speed, not for correctness, which is the opposite of the v1 situation."
-  #{2 3})
+  The value layout changed once WITHIN v2, during that branch, from the
+  `{:meta .. :value ..}` map to the length-prefixed form. That needed no version
+  bump because no v2 store existed outside development, and because the two
+  value layouts are decidable from byte 0 anyway -- a store carrying both reads
+  correctly and converts each entry as ordinary writes touch it. Bumping to 3
+  would have advertised compatibility with a format that has no users."
+  2)
 
 ;; There is deliberately no `reserved-key?` predicate. Every caller that used to
 ;; need one -- `-keys`, and every unbounded range -- bounds its scan at
@@ -173,7 +168,7 @@
                            "a future release.")))
           {:key-format :v1 :versioned? false :navigable? false})
 
-      (contains? compatible-format-versions detected)
+      (= detected current-format-version)
       (do (when (and (some? versioned?)
                      (not= (boolean versioned?) (boolean (:versioned? marker))))
             (throw (ex-info (str "Store at " path " was created with :versioned? "
@@ -215,17 +210,17 @@
   CBOR for the integer 12 -- which a WRAPPED konserve value never is, because
   it is always a map.
 
-  Note the qualifier. That invariant covers the legacy and v2 layouts, both of
-  which wrap; it says nothing about a bare value, and `(k/assoc store :k 12)`
-  under a bare layout would write exactly this byte. `split-tag` below does not
-  rest on any such invariant.
+  Note the qualifier. That invariant covers the legacy and envelope layouts,
+  both of which wrap; it says nothing about a bare value, and
+  `(k/assoc store :k 12)` under a bare layout would write exactly this byte.
+  `split-tag` below does not rest on any such invariant.
 
   `legacy-blobs-start-with-the-map-tag` pins this one, since v1 and v2 still
   rest on it."
   0x0C)
 
 (def ^:const split-tag
-  "First byte of a v3 blob, which is `<0x1C><meta-len:u32><meta><value>`.
+  "First byte of a SPLIT blob, which is `<0x1C><meta-len:u32><meta><value>`.
 
   NOT A WELL-FORMED CBOR INITIAL BYTE, and that is the whole point. RFC 8949
   reserves additional information 28-30, so major type 0 with ai=28 -- 0x1C --
@@ -251,7 +246,7 @@
   makes both constant-time from one key. Measured over 20k rows, one field:
 
     envelope   0.163 us/row read, 0.766 meta, 124 B
-    v3         0.091         ,    0.726     , 111 B
+    split      0.091         ,    0.726     , 111 B
     bare value 0.086 (the floor -- no metadata stored at all)
 
   Reads reach the floor, metadata stays constant-time, and the blob is SMALLER:
@@ -379,12 +374,12 @@
   (= legacy-map-tag (blob-byte blob 0)))
 
 (defn- split?
-  "Whether a blob is in the v3 length-prefixed layout -- see `split-tag`."
+  "Whether a blob is in the length-prefixed SPLIT layout -- see `split-tag`."
   [blob]
   (= split-tag (blob-byte blob 0)))
 
 (defn- value-offset
-  "Where the value item starts in a v3 blob.
+  "Where the value item starts in a split blob.
 
    THE POINT OF THE WHOLE LAYOUT: four byte loads and an add, with no
    dependence on the metadata's contents. In the v2 envelope the same question
@@ -409,7 +404,7 @@
    value for a document that has the field. So the condition has to be tested
    for rather than caught, which is what this is for. `project` used to raise
    only because the stringref wrapper sat at the ROOT of a v2 blob and boring's
-   cursor refused to descend it; under v3 the wrapper is on the value item and
+   cursor refused to descend it; in a split blob the wrapper is on the value item and
    the same blob went quietly to nil. `fold` never raised either way."
   [blob ^long off]
   (and (= 0xD9 (blob-byte blob off))
@@ -440,7 +435,7 @@
     out))
 
 (defn- store-encode-entry
-  "Encode a konserve entry -- metadata and value -- in the v3 layout.
+  "Encode a konserve entry -- metadata and value -- in the split layout.
 
   Two `boring/encode` calls and a copy, where v2 made one call on a two-entry
   map. The extra call is not extra WORK: the map's own entries had to be
@@ -467,9 +462,9 @@
   written keep their format forever, and every read looks at the byte in front
   of it. Measured free: the check is one array load against a ~18 us decode.
 
-  THREE FORMATS NOW, all decidable from byte 0 -- see `split-tag`. v3 is not a
-  map on the wire at all, so it is reassembled into the `{:meta .. :value ..}`
-  shape every caller here already expects. Callers that want only one half
+  THREE LAYOUTS, all decidable from byte 0 -- legacy, envelope and split; see
+  `split-tag`. A split blob is not a map on the wire at all, so it is
+  reassembled into the `{:meta .. :value ..}` shape every caller here expects. Callers that want only one half
   should say so: `store-decode-meta` and `store-decode-value` each read one
   item and leave the other's bytes untouched, which is the entire reason the
   layout exists."
@@ -487,6 +482,20 @@
       (buf/decode data-bytes))
 
     :else (boring/decode data-bytes (boring-opts store))))
+
+(defn ^:no-doc decode-entry
+  "`store-decode`, for a caller with no connected store.
+
+   The counterpart of `encode-entry`, and the reason both are public: a
+   migration reads entries out of one env and writes them into another without
+   a store record around either, and it must not carry its own copy of the
+   format dispatch. `konserve-lmdb.migrate` did carry one, and it went stale
+   the moment the split layout arrived -- it met 0x1C and decoded it as raw
+   CBOR.
+
+   `store-like` is any map carrying `:registry` and `:type-handlers`."
+  [store-like ^bytes blob]
+  (store-decode store-like blob))
 
 (defn- custom-handlers?
   "Whether this store has any user-registered legacy type handlers.
@@ -520,14 +529,14 @@
   this the mapping itself rather than a copy of it. `ctx` is an optional
   `nav/context`; without one this decodes.
 
-  NO FORMAT READS THE VALUE. The legacy format never did. v3 does not because
-  the metadata is a whole item at a fixed offset. v2 does not because `:meta`
-  happens to be the FIRST KEY ON THE WIRE -- the envelope is a two-entry
-  array-map and boring preserves insertion order, so every v2 blob opens
+  NO LAYOUT READS THE VALUE. Legacy never did. A split blob does not, because
+  the metadata is a whole item at a fixed offset. An envelope blob does not
+  either, because `:meta` happens to be the FIRST KEY ON THE WIRE -- it is a
+  two-entry array-map and boring preserves insertion order, so it opens
   `a2 d8 27 65 3a 6d 65 74 61` and navigation reaches `:meta` without skipping
   the value at all.
 
-  That last one is luck, and v3 stops relying on it. Measured over a whole
+  That last one is luck, and the split layout stops relying on it. Measured over a whole
   store: 4.331 us/row through the pre-nav path against 1.734 at 193-byte
   records, and 69.0 against 9.5 at 32 KB, where the old path dragged every
   document past to read a timestamp.
@@ -545,7 +554,7 @@
   ([store blob] (store-decode-meta store blob nil))
   ([store blob ctx]
    (cond
-     ;; v3: one item at a fixed offset. No navigation, no context needed, and
+     ;; Split: one item at a fixed offset. No navigation, no context, and
      ;; nothing about the value is touched -- not even its length.
      (split? blob)
      (boring/decode-at (blob-bytes blob) split-header-size (boring-opts store))
@@ -576,11 +585,11 @@
 (defn- store-decode-value
   "Just the value of a stored blob, in whichever format it was written.
 
-  The mirror of `store-decode-meta`, and on v3 it is the same trick in the
-  other direction: one item at an offset the header states, with the metadata's
+  The mirror of `store-decode-meta`, and on a split blob it is the same trick
+  in the other direction: one item at an offset the header states, with the metadata's
   bytes never read. On v2 and legacy there is no way to avoid decoding the
   whole map and taking `:value` from it, because the value's position depends
-  on the metadata's size -- which is the entire reason v3 exists.
+  on the metadata's size -- which is the entire reason the split layout exists.
 
   A blob with no konserve wrapper at all -- one the Direct API wrote -- has no
   value to take, and this reports `::no-wrapper` rather than nil so the caller
@@ -613,8 +622,9 @@
           (buf/decode-from* registry buf)
           (buf/decode-from buf))
         ;; A ByteSource, so `split?` and `value-offset` classify it exactly as
-        ;; they do a byte array. FORGETTING v3 HERE WAS A REAL BUG, not a slow
-        ;; path: this is the read half of every read-modify-write, so a v3 blob
+        ;; they do a byte array. FORGETTING THE SPLIT LAYOUT HERE WAS A REAL
+        ;; BUG, not a slow path: this is the read half of every
+        ;; read-modify-write, so a split blob
         ;; reached `boring/decode` as raw CBOR and raised `reserved
         ;; additional-info 28` -- 0x1C read as an item rather than as a header.
         (let [src (bmm/segment-source (MemorySegment/ofBuffer buf))]
@@ -708,7 +718,7 @@
                  (let [key (first key-vec)
                        path (rest key-vec)]
                    (if-let [data-bytes (current-value-bytes this key)]
-                     ;; Reads the value item only. On v3 the metadata's bytes
+                     ;; Reads the value item only. In a split blob the metadata
                      ;; are never touched -- its length is in the header.
                      (let [value (store-decode-value this data-bytes)]
                        ;; A Direct-API blob can DECODE FINE and still be
@@ -1516,11 +1526,11 @@
          ;; it is document-independent.
          ctx (nav/context (boring-opts store))
          ;; ROOTING THE PATH IS A PER-BLOB DECISION, because the layout is.
-         ;; A v3 blob states where its value item begins, so navigation starts
+         ;; A split blob states where its value item begins, so navigation starts
          ;; there and the user's path is used verbatim. A v2 blob wraps the
          ;; value in `{:meta .. :value ..}`, so the path has to be rooted at
          ;; `:value` and every row pays to walk past the metadata first --
-         ;; which is precisely what v3 exists to stop doing. Either way callers
+         ;; which is what the split layout exists to stop doing. Either way callers
          ;; say what they mean about their data, not about our envelope.
          path (vec path)
          wrapped-path (into [:value] path)]
@@ -1537,8 +1547,8 @@
                  ;; the scan's arena and reading it afterwards raises
                  ;; IllegalStateException.
                  (fn [kb src]
-                   (let [v3? (split? src)
-                         root (if v3? (value-offset src) 0)
+                   (let [split? (split? src)
+                         root (if split? (value-offset src) 0)
                          _ (when (stringref-wrapped? src root)
                              (unnavigable-value! (decode-key kf kb) nil))
                          cur (try
@@ -1554,7 +1564,7 @@
                                              (nth c (long k) nil)
                                              (clojure.core/get c k))))
                                        (nav/source-at src root ctx)
-                                       (if v3? path wrapped-path))
+                                       (if split? path wrapped-path))
                                (catch Exception e
                                  ;; Almost always a blob written before the
                                  ;; store became navigable. Stores mix freely
@@ -1600,10 +1610,10 @@
 ;;;
 ;;; THE ENVELOPE IS GONE. It used to cost about 0.06 us/row: reaching `:value`
 ;;; meant skipping the whole `:meta` map, on every row, because within one CBOR
-;;; map one of the two accesses must walk past the other. The v3 layout puts the
+;;; map one of the two accesses must walk past the other. The split layout puts
 ;;; metadata's LENGTH in front instead, so both are constant-time from one key
 ;;; -- see `split-tag`. Measured in isolation over the same rows, one field:
-;;; 0.163 us/row through the v2 envelope against 0.091 through v3, where 0.086
+;;; 0.163 us/row through the envelope against 0.091 through the split, where 0.086
 ;;; is what a bare value with no metadata at all reaches.
 ;;;
 ;;; What remains above SQLite is the USER KEY, at 0.05-0.07 us/row, and it is
@@ -1831,7 +1841,7 @@
              ;; arrays rather than one of mixed type.
              ;;
              ;; TWO COMPILED PATHS, because the layout is a per-blob fact. On a
-             ;; v3 blob the value is its own item at a stated offset, so the
+             ;; split blob the value is its own item at a stated offset, so the
              ;; user's path is walked verbatim from there. On a v2 blob it is
              ;; nested under `:value`, so the path gains a step -- and that step
              ;; is the one that walks past the whole metadata map, on every row.
@@ -1879,10 +1889,10 @@
                                           (SegmentSource. (second (n/read-mdb-val-segment dv ar)))))
                                 ;; The layout is read off the blob, one byte,
                                 ;; rather than assumed from the store: a store
-                                ;; holds a mix of v2 and v3 indefinitely and no
+                                ;; holds a mix of both indefinitely and no
                                 ;; migration is needed to READ one.
-                                (let [v3? (= split-tag (.byteAt r 0))
-                                      root (if v3? (+ split-header-size (.u32At r 1)) 0)]
+                                (let [split? (= split-tag (.byteAt r 0))
+                                      root (if split? (+ split-header-size (.u32At r 1)) 0)]
                                   ;; A STRINGREF ITEM MISSES RATHER THAN RAISES:
                                   ;; the probe bytes never match, every field
                                   ;; reports absent, and the fold returns
@@ -1900,7 +1910,7 @@
                                     ;; typed error.
                                     (unnavigable-value!
                                      (kk/store-key->user-key (n/read-mdb-val kv)) nil))
-                                  (let [off (if v3?
+                                  (let [off (if split?
                                               (walk-path r root probes idxs)
                                               (walk-path r 0 w-probes w-idxs))]
                                     (if (neg? off) not-found (.readFrom r off))))))))

@@ -51,9 +51,10 @@
 
 (defn tombstone?
   "A zero-length value. Unambiguous, because no stored blob can be empty:
-   legacy and v2 blobs encode a `{:meta ... :value ...}` map, and a v3 blob is a
-   five-byte header followed by two CBOR items. The v2 reasoning is quoted
-   often enough that it is worth saying the v3 one does not depend on it."
+   legacy and envelope blobs encode a `{:meta ... :value ...}` map, and a split
+   blob is a five-byte header followed by two CBOR items. The envelope
+   reasoning is quoted often enough that it is worth saying the split one does
+   not depend on it."
   [^bytes vb]
   (or (nil? vb) (zero? (alength vb))))
 
