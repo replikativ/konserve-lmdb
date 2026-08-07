@@ -36,18 +36,32 @@
         (map (fn [i] [(keyword (str "k" i)) i])) (range 12)))
 
 (defn- probe
-  "Read `[:k11]` off the stored blob and report what the navigator saw."
+  "Read `[:k11]` off the stored blob and report what the navigator saw.
+
+  THE INDEX IS OPENED BEFORE THE METER STARTS, and that is the whole point of
+  the split. `Reader.skips` counts `skipFrom` CALLS, and opening an index makes
+  a fixed handful of them -- it locates the frame payload's elements
+  positionally, without decoding. Charging those to the walk compares
+  `open + walk` against `walk`, which is not a question anyone was asking: the
+  open is paid once per source and the walk is paid per lookup.
+
+  Measured on this document, the two are moving in opposite directions --
+  `{:open 6 :walk 1}` indexed against `{:open 0 :walk 5}` plain. The index cuts
+  the walk fivefold and the old single `:skips` number hid it behind a constant,
+  which is exactly the `present-but-unconsulted` illusion this file exists to
+  rule out, arriving from the other side."
   [store]
   (let [bs (#'s/current-value-bytes store :doc)
         opts (#'s/boring-opts store)
         c (nav/source-at bs (#'s/value-offset bs) opts)
         ^Reader r (.rdr ^boring.nav.Nav (.nav ^boring.nav.Cursor c))
+        idx (#'nav/nav-idx (.nav ^boring.nav.Cursor c))
         before (.skips r)
         v (nav/value (nav/walk c [:k11]))]
     {:bytes (alength ^bytes bs)
      :value v
      :skips (- (.skips r) before)
-     :index? (some? (#'nav/nav-idx (.nav ^boring.nav.Cursor c)))}))
+     :index? (some? idx)}))
 
 (defmacro ^:private with-store [[sym & opts] & body]
   `(let [path# (tmp-path)
