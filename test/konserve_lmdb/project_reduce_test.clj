@@ -1,4 +1,4 @@
-(ns konserve-lmdb.fold-test
+(ns konserve-lmdb.project-reduce-test
   "`fold` against `project`, on every spec both of them accept.
 
    `fold` exists to be faster, which means it re-implements what `project`
@@ -54,7 +54,7 @@
            (s/project store (dissoc spec :keys?) path not-found))))
 
 (defn- via-fold [store spec path]
-  (s/fold store spec path (fn [acc kk v] (conj acc [kk v])) []))
+  (s/project-reduce store spec [path] (fn [acc kk [v]] (conj acc [kk v])) []))
 
 (defn- agree?
   "fold and project must produce the same pairs, in the same order."
@@ -113,24 +113,24 @@
         (is (agree? store {:prefix ["u"]} [:tags 9])))
       (testing "with an explicit not-found"
         (is (= (via-project store {:prefix ["u"]} [:city] :none)
-               (s/fold store {:prefix ["u"]} [:city]
-                       (fn [acc kk v] (conj acc [kk v])) [] :none)))))))
+               (s/project-reduce store {:prefix ["u"]} [[:city]]
+                                 (fn [acc kk [v]] (conj acc [kk v])) [] :none)))))))
 
 (deftest fold-agrees-on-an-empty-range
   (with-store [store :navigable? true]
     (fill! store 20)
     (is (agree? store {:prefix ["nothing"]} [:city]))
-    (is (= 0 (s/fold store {:prefix ["nothing"]} [:city] (fn [a _ _] (inc a)) 0)))))
+    (is (= 0 (s/project-reduce store {:prefix ["nothing"]} [[:city]] (fn [a _ _] (inc a)) 0)))))
 
 ;;; The parts project does not have
 
 (deftest keys-false-drops-the-key-argument
   (with-store [store :navigable? true]
     (fill! store n-rows)
-    (let [with-keys (s/fold store {:prefix ["u"]} [:city]
-                            (fn [acc _ v] (update acc v (fnil inc 0))) {})
-          without (s/fold store {:prefix ["u"] :keys? false} [:city]
-                          (fn [acc v] (update acc v (fnil inc 0))) {})]
+    (let [with-keys (s/project-reduce store {:prefix ["u"]} [[:city]]
+                                      (fn [acc _ [v]] (update acc v (fnil inc 0))) {})
+          without (s/project-reduce store {:prefix ["u"] :keys? false} [[:city]]
+                                    (fn [acc [v]] (update acc v (fnil inc 0))) {})]
       (is (= with-keys without) "the aggregate is the same either way")
       (is (= n-rows (reduce + (vals without)))))))
 
@@ -138,18 +138,18 @@
   (with-store [store :navigable? true]
     (fill! store n-rows)
     (testing "inside the first chunk"
-      (is (= 5 (s/fold store {:prefix ["u"]} [:city]
-                       (fn [acc _ _] (if (>= (long acc) 5) (reduced acc) (inc acc)))
-                       0))))
+      (is (= 5 (s/project-reduce store {:prefix ["u"]} [[:city]]
+                                 (fn [acc _ _] (if (>= (long acc) 5) (reduced acc) (inc acc)))
+                                 0))))
     (testing "ACROSS a chunk boundary, which is where a hand-rolled fold gets it
               wrong: clojure.core/reduce unwraps a reduced, so a fold that
               delegated per chunk would lose the stop signal and keep scanning"
-      (is (= 700 (s/fold store {:prefix ["u"]} [:city]
-                         (fn [acc _ _] (if (>= (long acc) 700) (reduced acc) (inc acc)))
-                         0))))
+      (is (= 700 (s/project-reduce store {:prefix ["u"]} [[:city]]
+                                   (fn [acc _ _] (if (>= (long acc) 700) (reduced acc) (inc acc)))
+                                   0))))
     (testing "immediately"
-      (is (= :stop (s/fold store {:prefix ["u"]} [:city]
-                           (fn [_ _ _] (reduced :stop)) 0))))))
+      (is (= :stop (s/project-reduce store {:prefix ["u"]} [[:city]]
+                                     (fn [_ _ _] (reduced :stop)) 0))))))
 
 (deftest fold-counts-every-row-once
   (testing "the chunk stitching, stated as a count rather than as a comparison --
@@ -159,12 +159,12 @@
     (with-store [store :navigable? true]
       (fill! store n-rows)
       (doseq [c [1 2 7 511 512 513 5000]]
-        (is (= n-rows (s/fold store {:prefix ["u"] :chunk-size c} [:id]
-                              (fn [acc _ _] (inc (long acc))) 0))
+        (is (= n-rows (s/project-reduce store {:prefix ["u"] :chunk-size c} [[:id]]
+                                        (fn [acc _ _] (inc (long acc))) 0))
             (str "chunk-size " c))
         (is (= (reduce + (range n-rows))
-               (s/fold store {:prefix ["u"] :chunk-size c} [:id]
-                       (fn [acc _ v] (+ (long acc) (long v))) 0))
+               (s/project-reduce store {:prefix ["u"] :chunk-size c} [[:id]]
+                                 (fn [acc _ [v]] (+ (long acc) (long v))) 0))
             (str "chunk-size " c " -- and each row exactly once"))))))
 
 ;;; Refusals
@@ -177,18 +177,18 @@
     (with-store [store :navigable? false]
       (k/assoc store ["u" 1] (row 1) {:sync? true})
       (is (thrown? clojure.lang.ExceptionInfo
-                   (s/fold store {:prefix ["u"]} [:city] (fn [a _ _] a) 0))))))
+                   (s/project-reduce store {:prefix ["u"]} [[:city]] (fn [a _ _] a) 0))))))
 
 (deftest fold-refuses-a-misspelled-spec-key
   (with-store [store :navigable? true]
     (fill! store 10)
     (is (thrown? clojure.lang.ExceptionInfo
-                 (s/fold store {:prefix ["u"] :revrese? true} [:city]
-                         (fn [a _ _] a) nil))
+                 (s/project-reduce store {:prefix ["u"] :revrese? true} [[:city]]
+                                   (fn [a _ _] a) nil))
         "a misspelled key must be refused, not silently ignored")
     (testing ":keys? is a real spec key and must be accepted"
-      (is (= 10 (s/fold store {:prefix ["u"] :keys? false} [:city]
-                        (fn [a _] (inc (long a))) 0))))))
+      (is (= 10 (s/project-reduce store {:prefix ["u"] :keys? false} [[:city]]
+                                  (fn [a _] (inc (long a))) 0))))))
 
 ;;; Versioned mode
 
@@ -205,5 +205,71 @@
       (is (agree? store {:prefix ["u"] :reverse? true} [:city]))
       (is (agree? store {:prefix ["u"] :limit 50} [:city]))
       (testing "and the newest version is the one that is read"
-        (is (= #{1} (s/fold store {:prefix ["u"] :keys? false} [:pass]
-                            (fn [acc v] (conj acc v)) #{})))))))
+        (is (= #{1} (s/project-reduce store {:prefix ["u"] :keys? false} [[:pass]]
+                                      (fn [acc [v]] (conj acc v)) #{})))))))
+
+;;; Several paths at once
+
+(deftest several-paths-agree-with-several-projections
+  (testing "the reason for taking a vector of paths: one scan where a
+            single-path call needs one scan per field. The answer must be
+            identical to projecting each field separately and zipping."
+    (with-store [store :navigable? true]
+      (fill! store 300)
+      (doseq [paths [[[:city]]
+                     [[:city] [:id]]
+                     [[:city] [:id] [:nested :deep :n]]
+                     [[:tags 0] [:tags 1] [:city] [:id]]]]
+        (let [columns (mapv #(into {} (s/project store {:prefix ["u"]} %)) paths)
+              expected (mapv (fn [i]
+                               [["u" i] (mapv #(get % ["u" i]) columns)])
+                             (range 300))
+              got (s/project-reduce store {:prefix ["u"]} paths
+                                    (fn [acc k vs] (conj acc [k vs])) [])]
+          (is (= expected got) (pr-str paths))
+          (is (every? #(= (count paths) (count (second %))) got)
+              "one entry per path, in order"))))))
+
+(deftest a-path-absent-from-some-documents-is-not-found-per-path
+  (testing "heterogeneous documents are the ordinary case, not an error: each
+            path reports independently, so a row that has one field and not the
+            other still contributes the one it has."
+    (with-store [store :navigable? true]
+      (doseq [i (range 100)]
+        (k/assoc store ["u" i]
+                 (cond-> {:id i}
+                   (even? i) (assoc :city "Berlin")
+                   (zero? (mod i 3)) (assoc :revenue 10.0))
+                 {:sync? true}))
+      (let [rows (s/project-reduce store {:prefix ["u"]} [[:city] [:revenue]]
+                                   (fn [acc _ vs] (conj acc vs)) []
+                                   :missing)]
+        (is (= 100 (count rows)))
+        (is (= 50 (count (remove #(= :missing (first %)) rows))) "cities present")
+        (is (= 34 (count (remove #(= :missing (second %)) rows))) "revenues present")
+        (testing "and an aggregate can simply skip what is absent"
+          (is (= 340.0 (s/project-reduce store {:prefix ["u"] :keys? false}
+                                         [[:revenue]]
+                                         (fn [acc [r]] (if (= :missing r) acc (+ acc r)))
+                                         0.0 :missing))))))))
+
+(deftest paths-must-be-a-vector-of-paths
+  (testing "`[:city]` is one path of one step and `[[:city]]` is a vector of one
+            path -- nothing in the data tells them apart, so passing the first
+            where the second is meant must be refused rather than walked as
+            steps :c, :i, :t ..."
+    (with-store [store :navigable? true]
+      (fill! store 10)
+      (doseq [bad [[:city] [] nil :city [[:city] :revenue]]]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (s/project-reduce store {:prefix ["u"]} bad (fn [a _ _] a) 0))
+            (str "must refuse " (pr-str bad)))))))
+
+(deftest several-paths-obey-reduced-and-limit
+  (with-store [store :navigable? true]
+    (fill! store n-rows)
+    (is (= 700 (s/project-reduce store {:prefix ["u"]} [[:city] [:id]]
+                                 (fn [acc _ _] (if (>= (long acc) 700) (reduced acc) (inc acc)))
+                                 0)))
+    (is (= 40 (s/project-reduce store {:prefix ["u"] :limit 40} [[:city] [:id]]
+                                (fn [acc _ _] (inc (long acc))) 0)))))

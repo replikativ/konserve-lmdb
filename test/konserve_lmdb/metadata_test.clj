@@ -270,9 +270,11 @@
             (is (= {:v 1} (k/get store :old nil {:sync? true}))
                 "the unnavigable blob still DECODES -- only navigation is refused")
             (doseq [[label f] [["project" #(doall (s/project store {} [:v]))]
-                               ["fold"    #(s/fold store {} [:v] (fn [a _ _] a) 0)]
-                               ["fold, :keys? false"
-                                #(s/fold store {:keys? false} [:v] (fn [a _] a) 0)]]]
+                               ["project-reduce"
+                                #(s/project-reduce store {} [[:v]] (fn [a _ _] a) 0)]
+                               ["project-reduce, :keys? false"
+                                #(s/project-reduce store {:keys? false} [[:v]]
+                                                   (fn [a _] a) 0)]]]
               (let [e (try (f) nil (catch Exception e e))]
                 (is (some? e) (str label " must refuse"))
                 (is (= :konserve-lmdb/unnavigable-value (:type (ex-data e)))

@@ -1822,31 +1822,48 @@
                           [@r n nil true]
                           (recur r (inc n) false))))))))))))))
 
-(defn fold
-  "Reduce one projected field over a key range. The fast path for aggregation.
+(defn project-reduce
+  "Reduce a projection over a key range, without materialising rows.
 
-   (fold store {:prefix [\"user\"]} [:profile :city]
-         (fn [acc key city] (update acc city (fnil inc 0)))
-         {})
+   (project-reduce store {:prefix [\"user\"]} [[:profile :city] [:revenue]]
+                   (fn [acc key [city revenue]]
+                     (update acc city (fnil + 0.0) revenue))
+                   {})
 
-   `path` is a `get-in`-style path into the stored value, exactly as `project`
-   takes it, and integer steps index into vectors. `f` is
-   `(fn [acc user-key value] acc)`, or `(fn [acc value] acc)` when the spec
-   carries `:keys? false` -- worth skipping the key decode when the aggregate
-   does not name its rows. `f` may return `reduced` to stop, and that stops the
-   SCAN, not just the reduction: no further chunk is read.
+   `paths` is a VECTOR OF PATHS, each a `get-in`-style path into the stored
+   value exactly as `project` takes one, with integer steps indexing vectors.
+   `f` is `(fn [acc user-key vals] acc)`, or `(fn [acc vals] acc)` when the
+   spec carries `:keys? false`. `vals` is a vector with one entry per path, in
+   order, `not-found` wherever a path is absent -- so a scan over documents of
+   different shapes is the ordinary case rather than an error. `f` may return
+   `reduced` to stop, and that stops the SCAN, not just the reduction.
+
+   ONE PASS FOR EVERY FIELD YOU NAME. This is the point of taking several
+   paths: a group-by-and-sum needs two fields, and with one path per call that
+   is two full scans plus a join. Measured over 20k rows, grouping revenue by
+   city: 0.967 us/row through two scans against 0.203 through one call, and
+   each additional path after the first costs about 0.03.
+
+   A VECTOR RATHER THAN TRAILING ARGUMENTS, and it is not a compromise. The
+   obvious alternative -- `(f acc k v1 v2 ...)` with an arity per path count --
+   measured SLOWER at every arity tried (2 paths: 0.222 against 0.203; 4 paths:
+   0.322 against 0.284), because filling an object array in a tight loop and
+   wrapping it with `createOwning` beats a chain of closure calls. It also
+   needs no arity ceiling and no cliff beyond it, and it is the shape a caller
+   wants when the paths are computed rather than written out -- which is the
+   case whenever the schema is only partly known.
 
    WHY THIS IS NOT `(reduce f init (project ...))`. A Range yields
    `[user-key projected]` pairs, and building them is most of what a projection
    costs -- a decoded key, a boxed value and a pair vector per row, none of
    which an aggregate keeps. Measured over 20k rows in one run: 0.461 us/row
-   into a vector, 0.439 reducing the same Range, 0.130 through this with
-   `:keys? false`. SQLite's JSONB answers the same query at about 0.100 and
-   Postgres at about 0.130.
+   into a vector, 0.439 reducing the same Range, 0.203 through this.
 
-   See the section comment above for where the rest goes. It is not the codec:
-   it is the user key, which is why `:keys? false` exists, and the konserve
-   envelope, which costs a second lookup on every row.
+   THE NAME. This was `fold`, which was wrong twice over: `fold` in Clojure is
+   `clojure.core.reducers/fold`, a PARALLEL reduce-and-combine, and this is a
+   strictly sequential cursor walk; and it said nothing about the projection,
+   which is the whole reason it is fast. `project` yields the same rows lazily
+   as pairs; this reduces them eagerly without building any.
 
    REQUIRES A NAVIGABLE STORE, for the reason `project` does: stringref blobs
    cannot be navigated at all, since a cursor holds an offset and cannot
@@ -1854,21 +1871,29 @@
 
    ON A VERSIONED STORE THIS IS CORRECT BUT NOT FAST. Dedupe needs to group a
    key's versions and inspect them for tombstones AFTER the rows have been
-   read, which a fold running inside the transaction cannot do -- so it falls
-   back to reducing over `project`, answering identically and buying nothing.
-   Declining outright would be worse: a caller would have to branch on a
-   property of the store to get a right answer at all.
+   read, which a reduction running inside the transaction cannot do -- so it
+   falls back to reducing over `project`, answering identically and buying
+   nothing. Declining outright would be worse: a caller would have to branch on
+   a property of the store to get a right answer at all.
 
-   THE VALUE IS REALISED BEFORE `f` SEES IT. Nothing lazy over LMDB's mapping
-   escapes the transaction; only the accumulator outlives the scan. `f` may
-   keep the value it is handed."
-  ([store spec path f init] (fold store spec path f init nil))
-  ([^LMDBStore store spec path f init not-found]
-   (assert-ordered! store "fold")
+   THE VALUES ARE REALISED BEFORE `f` SEES THEM. Nothing lazy over LMDB's
+   mapping escapes the transaction; only the accumulator outlives the scan. `f`
+   may keep the vector it is handed."
+  ([store spec paths f init] (project-reduce store spec paths f init nil))
+  ([^LMDBStore store spec paths f init not-found]
+   (assert-ordered! store "project-reduce")
    (validate-spec! spec)
+   ;; `[:city]` is one path of one step and `[[:city]]` is a vector of one
+   ;; path, and nothing in the data distinguishes them -- so the mistake is
+   ;; caught here rather than silently walking `:c`, `:i`, `:t`... as steps.
+   (when-not (and (sequential? paths) (seq paths) (every? sequential? paths))
+     (throw (ex-info (str "paths must be a non-empty vector OF PATHS, each a "
+                          "vector of steps -- [[:city] [:revenue]], not "
+                          "[:city]. Got " (pr-str paths))
+                     {:type :store-configuration-error :paths paths})))
    (when-not (:navigable? store)
-     (throw (ex-info (str "fold needs a navigable store. This one writes "
-                          "stringref-compressed blobs, which cannot be "
+     (throw (ex-info (str "project-reduce needs a navigable store. This one "
+                          "writes stringref-compressed blobs, which cannot be "
                           "navigated -- a cursor holds an offset and cannot "
                           "resolve a reference defined earlier in the stream. "
                           "Reconnect with :navigable? true (about +17% size).")
@@ -1876,12 +1901,18 @@
                       :backend "konserve-lmdb" :path (:path store)})))
    ;; `clojure.core/get`: this namespace excludes `get` and defines its own,
    ;; which takes a store and a key.
-   (let [keys? (clojure.core/get spec :keys? true)]
+   (let [keys? (clojure.core/get spec :keys? true)
+         n-paths (count paths)]
      (if (:versioned? store)
-       ;; Correct, not fast -- see the docstring.
-       (reduce (fn [acc [k v]] (if keys? (f acc k v) (f acc v)))
-               init
-               (project store (dissoc spec :keys?) path not-found))
+       ;; Correct, not fast -- see the docstring. One `project` per path,
+       ;; zipped, so the answer is identical to the fast path's.
+       (let [columns (mapv #(into {} (project store (dissoc spec :keys?) % not-found))
+                           paths)
+             order (mapv first (project store (dissoc spec :keys?) (first paths) not-found))]
+         (reduce (fn [acc k]
+                   (let [vals (mapv #(clojure.core/get % k not-found) columns)]
+                     (if keys? (f acc k vals) (f acc vals))))
+                 init order))
        (let [opts (assoc (boring-opts store) :stringref false)
              ;; PROBES ENCODED ONCE, not once per row. This is what a compiled
              ;; access path is: the shape of the query is known before the scan
@@ -1889,17 +1920,21 @@
              ;; See `walk-path` for why the two step kinds live in separate
              ;; arrays rather than one of mixed type.
              ;;
-             ;; TWO COMPILED PATHS, because the layout is a per-blob fact. On a
-             ;; split blob the value is its own item at a stated offset, so the
-             ;; user's path is walked verbatim from there. On a v2 blob it is
-             ;; nested under `:value`, so the path gains a step -- and that step
-             ;; is the one that walks past the whole metadata map, on every row.
+             ;; TWO COMPILED FORMS PER PATH, because the layout is a per-blob
+             ;; fact. In a split blob the value is its own item at a stated
+             ;; offset, so the user's path is walked verbatim from there. In an
+             ;; envelope blob it is nested under `:value`, so the path gains a
+             ;; step -- and that step is the one that walks past the whole
+             ;; metadata map, on every row.
+             ;; An object-array PAIR, not a Clojure vector, because the
+             ;; per-row loop below reaches into it with `aget`.
              compile-path (fn [steps]
-                            [(object-array (map #(when-not (integer? %)
-                                                   (boring/encode % opts)) steps))
-                             (long-array (map #(if (integer? %) (long %) 0) steps))])
-             [probes idxs] (compile-path (vec path))
-             [w-probes w-idxs] (compile-path (into [:value] path))
+                            (object-array
+                             [(object-array (map #(when-not (integer? %)
+                                                    (boring/encode % opts)) steps))
+                              (long-array (map #(if (integer? %) (long %) 0) steps))]))
+             compiled (object-array (map #(compile-path (vec %)) paths))
+             wrapped (object-array (map #(compile-path (into [:value] %)) paths))
              [start end] (range-bounds spec)
              end (or end reserved-lower-bound)
              ;; `store-key->user-key` directly rather than `decode-key`, which
@@ -1909,7 +1944,7 @@
                         (fn [kb] (kp (kk/store-key->user-key kb))))
              chunk (:chunk-size spec default-chunk-size)
              reverse? (boolean (:reverse? spec))
-             ;; ONE Reader and ONE buffer for the whole fold, rebound per row.
+             ;; ONE Reader and ONE buffer for the whole scan, rebound per row.
              ;; The buffer is FIXED at the copy threshold and never grows: a row
              ;; too large for it is one that should be navigated in place
              ;; anyway, so growth would only ever produce a buffer the next
@@ -1925,48 +1960,53 @@
              ;; overload for this; see its Reader.reset(byte[], int).
              read-row (fn [kv dv ar]
                         (let [size (n/mdb-val-size dv)]
-                          ;; An ABSENT field is `not-found`, not an error: a
-                          ;; scan over heterogeneous documents is the normal
-                          ;; case. A zero-length value is a versioned tombstone,
-                          ;; which this path never sees, or a corrupt row --
-                          ;; absent either way.
+                          ;; A zero-length value is a versioned tombstone, which
+                          ;; this path never sees, or a corrupt row -- every
+                          ;; path reads as absent either way.
                           (if-not (pos? size)
-                            not-found
-                            (do (if (<= size max-copy-bytes)
-                                  (.reset r buf (int (n/copy-mdb-val! dv buf)))
-                                  (.reset r ^ByteSource
-                                          (SegmentSource. (second (n/read-mdb-val-segment dv ar)))))
-                                ;; The layout is read off the blob, one byte,
-                                ;; rather than assumed from the store: a store
-                                ;; holds a mix of both indefinitely and no
-                                ;; migration is needed to READ one.
-                                (let [split? (= split-tag (.byteAt r 0))
-                                      root (if split? (+ split-header-size (.u32At r 1)) 0)]
-                                  ;; A STRINGREF ITEM MISSES RATHER THAN RAISES:
-                                  ;; the probe bytes never match, every field
-                                  ;; reports absent, and the fold returns
-                                  ;; `not-found` for documents that have the
-                                  ;; field. So it is tested for. See
-                                  ;; `stringref-wrapped?`.
-                                  (when (and (= 0xD9 (.byteAt r root))
-                                             (= 0x01 (.byteAt r (+ root 1)))
-                                             (= 0x00 (.byteAt r (+ root 2))))
-                                    ;; The key is copied HERE, on the failure
-                                    ;; path only. Naming the offending row then
-                                    ;; costs nothing per row -- and `kb` is nil
-                                    ;; under `:keys? false`, so decoding it
-                                    ;; would have raised an NPE in place of a
-                                    ;; typed error.
-                                    (unnavigable-value!
-                                     (kk/store-key->user-key (n/read-mdb-val kv)) nil))
-                                  (let [off (if split?
-                                              (walk-path r root probes idxs)
-                                              (walk-path r 0 w-probes w-idxs))]
-                                    (if (neg? off) not-found (.readFrom r off))))))))
+                            (vec (repeat n-paths not-found))
+                            (do
+                              (if (<= size max-copy-bytes)
+                                (.reset r buf (int (n/copy-mdb-val! dv buf)))
+                                (.reset r ^ByteSource
+                                        (SegmentSource. (second (n/read-mdb-val-segment dv ar)))))
+                              ;; The layout is read off the blob, one byte,
+                              ;; rather than assumed from the store: a store
+                              ;; holds a mix of both indefinitely and no
+                              ;; migration is needed to READ one.
+                              (let [split? (= split-tag (.byteAt r 0))
+                                    root (if split? (+ split-header-size (.u32At r 1)) 0)]
+                                ;; A STRINGREF ITEM MISSES RATHER THAN RAISES:
+                                ;; the probe bytes never match, every field
+                                ;; reports absent, and the reduction returns
+                                ;; `not-found` for documents that have the
+                                ;; field. So it is tested for. See
+                                ;; `stringref-wrapped?`.
+                                (when (and (= 0xD9 (.byteAt r root))
+                                           (= 0x01 (.byteAt r (+ root 1)))
+                                           (= 0x00 (.byteAt r (+ root 2))))
+                                  ;; The key is copied HERE, on the failure path
+                                  ;; only. Naming the offending row then costs
+                                  ;; nothing per row -- and `kb` is nil under
+                                  ;; `:keys? false`, so decoding it would have
+                                  ;; raised an NPE in place of a typed error.
+                                  (unnavigable-value!
+                                   (kk/store-key->user-key (n/read-mdb-val kv)) nil))
+                                ;; An object array filled in place, then handed
+                                ;; to `createOwning`, which takes ownership
+                                ;; rather than copying. Measured faster than a
+                                ;; transient vector AND faster than an arity
+                                ;; specialised per path count -- see the
+                                ;; docstring.
+                                (let [out (object-array n-paths)]
+                                  (dotimes [i n-paths]
+                                    (let [pi (aget ^objects (if split? compiled wrapped) i)
+                                          off (walk-path r root
+                                                         (aget ^objects pi 0)
+                                                         (aget ^objects pi 1))]
+                                      (aset out i (if (neg? off) not-found (.readFrom r off)))))
+                                  (clojure.lang.LazilyPersistentVector/createOwning out)))))))
              ;; Two step functions rather than one branching on `keys?` per row.
-             ;; Both need the key bytes now: an unnavigable row names its key,
-             ;; and a fold with `:keys? false` still has to say WHICH row it
-             ;; could not read.
              step (if keys?
                     (fn [acc kb kv dv ar]
                       (f acc (kk/store-key->user-key kb) (read-row kv dv ar)))
