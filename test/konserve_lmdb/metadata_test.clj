@@ -249,40 +249,71 @@
 
 ;;; Blobs that cannot be navigated
 
-(deftest unnavigable-values-are-named-not-skipped
-  (testing "a stringref blob MISSES rather than raises under navigation: the
-            probe bytes never match, so every field reports absent and a
-            projection quietly returns not-found for a document that has the
-            field. Both `project` and `fold` therefore test for the wrapper
-            instead of catching an exception.
+(deftest stringref-rows-are-answered-not-refused
+  (testing "I had this backwards. `boring.nav` DOES navigate a stringref item:
+            the cursor stands on a tag it has no view for, falls back to
+            realising it, and returns the right value -- including for a field
+            whose payload is itself a stringref REFERENCE. Verified against a
+            real blob written before the store was navigable.
 
-            `fold` never raised on this at all before -- it returned the
-            not-found value, which is the failure mode this codebase treats as
-            worse than an error."
+            So the guard I added refused rows boring answers correctly. It is
+            gone: `project` navigates them (slowly, via that fallback) and
+            `project-reduce` realises the item and reads the path out of the
+            value. Correct beats a refusal here, because a store holds a mix of
+            encodings indefinitely and the caller did not choose which rows are
+            old."
     (let [path (tmp-path)]
       (try
         (let [old (s/connect-store path :navigable? false)]
-          (k/assoc old :old {:v 1} {:sync? true})
+          (k/assoc old :old {:v 1 :w "alexander" :x "alexander"} {:sync? true})
           (s/release-store old))
         (let [store (s/connect-store path :navigable? true)]
           (try
-            (k/assoc store :new {:v 2} {:sync? true})
-            (is (= {:v 1} (k/get store :old nil {:sync? true}))
-                "the unnavigable blob still DECODES -- only navigation is refused")
-            (doseq [[label f] [["project" #(doall (s/project store {} [:v]))]
-                               ["project-reduce"
-                                #(s/project-reduce store {} [[:v]] (fn [a _ _] a) 0)]
-                               ["project-reduce, :keys? false"
-                                #(s/project-reduce store {:keys? false} [[:v]]
-                                                   (fn [a _] a) 0)]]]
-              (let [e (try (f) nil (catch Exception e e))]
-                (is (some? e) (str label " must refuse"))
-                (is (= :konserve-lmdb/unnavigable-value (:type (ex-data e)))
-                    (str label " raises a TYPED error, not an NPE"))
-                (is (= :old (:key (ex-data e)))
-                    (str label " names which key"))))
+            (k/assoc store :new {:v 2 :w "beta" :x "beta"} {:sync? true})
+            (is (= {:v 1 :w "alexander" :x "alexander"}
+                   (k/get store :old nil {:sync? true})))
+            (testing "project answers the stringref row"
+              (is (= #{[:old "alexander"] [:new "beta"]}
+                     (set (s/project store {} [:w])))))
+            (testing "including a field stored as a REFERENCE, not a literal"
+              (is (= #{[:old "alexander"] [:new "beta"]}
+                     (set (s/project store {} [:x])))))
+            (testing "and project-reduce does too"
+              (is (= #{"alexander" "beta"}
+                     (s/project-reduce store {:keys? false} [[:x]]
+                                       (fn [acc [v]] (conj acc v)) #{}))))
+            (testing "an absent path is still not-found, not an error"
+              (is (= #{:none} (s/project-reduce store {:keys? false} [[:nope]]
+                                                (fn [acc [v]] (conj acc v)) #{} :none))))
             (finally (s/release-store store))))
         (finally (delete-dir (File. ^String path)))))))
+
+(deftest an-integer-step-is-a-key-on-a-map-and-a-position-on-an-array
+  (testing "boring's cursor has always got this right; both of konserve-lmdb's
+            own walkers got it wrong, in opposite directions. `project` used
+            `nth` for integer steps -- a workaround for cursor behaviour that no
+            longer exists -- so it reported a present integer KEY absent.
+            `project-reduce` read `headArgAt` on a map head as an entry count
+            and indexed positionally through alternating key/value slots, so it
+            returned the first VALUE: \"a\" where the truth is \"b\". A silently
+            wrong value, not a miss."
+    (with-store [store :navigable? true]
+      (k/assoc store :m {0 "a" 1 "b"} {:sync? true})
+      (k/assoc store :v {:xs [10 20 30]} {:sync? true})
+      (testing "integer key into a map"
+        (is (= [[:m "b"]] (vec (s/project store {:from :m :to :m :to-inclusive? true} [1]))))
+        (is (= ["b"] (s/project-reduce store {:from :m :to :m :to-inclusive? true
+                                              :keys? false}
+                                       [[1]] (fn [a [v]] (conj a v)) []))))
+      (testing "integer index into an array, which must still work"
+        (is (= [[:v 20]] (vec (s/project store {:from :v :to :v :to-inclusive? true}
+                                         [:xs 1]))))
+        (is (= [30] (s/project-reduce store {:from :v :to :v :to-inclusive? true
+                                             :keys? false}
+                                      [[:xs 2]] (fn [a [v]] (conj a v)) []))))
+      (testing "and both agree with a full decode"
+        (is (= (get-in (k/get store :m nil {:sync? true}) [1])
+               (second (first (s/project store {:from :m :to :m :to-inclusive? true} [1])))))))))
 
 (deftest a-damaged-row-names-itself
   (testing "every other read path wraps its decode and reports the key. `-keys`

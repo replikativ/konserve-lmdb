@@ -431,26 +431,6 @@
              (bit-shift-left (blob-byte blob 3) 8)
              (blob-byte blob 4))))
 
-(defn- stringref-wrapped?
-  "Whether the item at `off` opens with CBOR tag 256, boring's stringref
-   namespace.
-
-   SUCH AN ITEM CANNOT BE NAVIGATED. A stringref is an INDEX into a table built
-   by reading the stream in order, and a cursor holds an offset -- so a
-   navigator reaching a reference has no table to resolve it against.
-
-   Navigation over one does not raise; it MISSES. The probe bytes simply never
-   match, every field reports absent, and a projection returns the not-found
-   value for a document that has the field. So the condition has to be tested
-   for rather than caught, which is what this is for. `project` used to raise
-   only because the stringref wrapper sat at the ROOT of a v2 blob and boring's
-   cursor refused to descend it; in a split blob the wrapper is on the value item and
-   the same blob went quietly to nil. `fold` never raised either way."
-  [blob ^long off]
-  (and (= 0xD9 (blob-byte blob off))
-       (= 0x01 (blob-byte blob (+ off 1)))
-       (= 0x00 (blob-byte blob (+ off 2)))))
-
 (defn- unnavigable-value!
   [key cause]
   (throw (ex-info (str "Cannot navigate the value at key " (pr-str key)
@@ -1616,20 +1596,19 @@
                  (fn [kb src]
                    (let [split? (split? src)
                          root (if split? (value-offset src) 0)
-                         _ (when (stringref-wrapped? src root)
-                             (unnavigable-value! (decode-key kf kb) nil))
                          cur (try
                                (reduce (fn [c k]
-                                         ;; `nth` for an integer step, not `get`.
-                                         ;; boring's Cursor answers `get` with an
-                                         ;; integer index as nil on a plain array
-                                         ;; -- a present element reported absent --
-                                         ;; so a path through a vector silently
-                                         ;; produced the not-found value.
-                                         (when c
-                                           (if (integer? k)
-                                             (nth c (long k) nil)
-                                             (clojure.core/get c k))))
+                                         ;; PLAIN `get` FOR EVERY STEP. This used
+                                         ;; `nth` for integers, because boring's
+                                         ;; Cursor once answered `get` with an
+                                         ;; integer index as nil on an array. It
+                                         ;; no longer does -- and the workaround
+                                         ;; had become the bug: `nth` on a MAP
+                                         ;; reported a present integer key
+                                         ;; absent, so `[1]` into `{0 "a" 1 "b"}`
+                                         ;; returned nil where boring's own
+                                         ;; cursor returns "b".
+                                         (when c (clojure.core/get c k)))
                                        (nav/source-at src root ctx)
                                        (if split? path wrapped-path))
                                (catch Exception e
@@ -1730,17 +1709,31 @@
    is a null check. Asking `integer?` would be a chain of five instanceof
    checks, and asking `bytes?` is a class lookup plus a component-type
    comparison; both run per step per row, and neither is needed when the shape
-   of the path is known before the scan starts."
-  ^long [^Reader r ^long root ^objects probes ^longs idxs]
-  (let [n (alength probes)]
+   of the path is known before the scan starts.
+
+   AN INTEGER STEP MEANS INDEX ON AN ARRAY AND KEY ON A MAP, decided from the
+   CONTAINER, not from the path. This treated every integer as a position, so
+   `[1]` into `{0 \"a\" 1 \"b\"}` read `headArgAt` on a MAP head -- the pair
+   count -- and indexed positionally through alternating key/value slots,
+   landing on the first value. It returned \"a\" where the truth is \"b\":
+   a silently wrong value, not a miss. `project` had the mirror of the same bug
+   and returned nil. boring's own cursor gets this right, which is what caught
+   it. So an integer step compiles to BOTH forms and the walker picks by major."
+  ^long [^Reader r ^long root ^objects compiled]
+  (let [^objects probes (aget compiled 0)
+        ^longs idxs (aget compiled 1)
+        ^booleans ints? (aget compiled 2)
+        n (alength probes)]
     (loop [i 0 off root]
       (if (or (neg? off) (= i n))
         off
-        (let [p (aget probes i)]
-          (recur (inc i)
-                 (if (nil? p)
-                   (nth-field r off (aget idxs i))
-                   (find-field r off ^bytes p))))))))
+        (recur (inc i)
+               ;; major 4 is an array. An integer step over one is a POSITION;
+               ;; everything else -- including an integer over a map, where the
+               ;; integer is the key -- is a key lookup.
+               (if (and (aget ints? i) (= 4 (.majorAt r off)))
+                 (nth-field r off (aget idxs i))
+                 (find-field r off ^bytes (aget probes i))))))))
 
 (def ^:private max-copy-bytes
   "Rows at or below this are copied into a reused heap buffer; larger ones are
@@ -1946,11 +1939,15 @@
              ;; metadata map, on every row.
              ;; An object-array PAIR, not a Clojure vector, because the
              ;; per-row loop below reaches into it with `aget`.
+             ;; EVERY step gets a probe, integers included -- an integer is a
+             ;; perfectly good map key and encodes as one. `ints?` records
+             ;; which steps could ALSO be positions, and `walk-path` decides
+             ;; from the container it is standing on.
              compile-path (fn [steps]
                             (object-array
-                             [(object-array (map #(when-not (integer? %)
-                                                    (boring/encode % opts)) steps))
-                              (long-array (map #(if (integer? %) (long %) 0) steps))]))
+                             [(object-array (map #(boring/encode % opts) steps))
+                              (long-array (map #(if (integer? %) (long %) 0) steps))
+                              (boolean-array (map integer? steps))]))
              compiled (object-array (map #(compile-path (vec %)) paths))
              wrapped (object-array (map #(compile-path (into [:value] %)) paths))
              [start end] (range-bounds spec)
@@ -1994,36 +1991,40 @@
                               ;; migration is needed to READ one.
                               (let [split? (= split-tag (.byteAt r 0))
                                     root (if split? (+ split-header-size (.u32At r 1)) 0)]
-                                ;; A STRINGREF ITEM MISSES RATHER THAN RAISES:
-                                ;; the probe bytes never match, every field
-                                ;; reports absent, and the reduction returns
-                                ;; `not-found` for documents that have the
-                                ;; field. So it is tested for. See
-                                ;; `stringref-wrapped?`.
-                                (when (and (= 0xD9 (.byteAt r root))
-                                           (= 0x01 (.byteAt r (+ root 1)))
-                                           (= 0x00 (.byteAt r (+ root 2))))
-                                  ;; The key is copied HERE, on the failure path
-                                  ;; only. Naming the offending row then costs
-                                  ;; nothing per row -- and `kb` is nil under
-                                  ;; `:keys? false`, so decoding it would have
-                                  ;; raised an NPE in place of a typed error.
-                                  (unnavigable-value!
-                                   (kk/store-key->user-key (n/read-mdb-val kv)) nil))
-                                ;; An object array filled in place, then handed
-                                ;; to `createOwning`, which takes ownership
-                                ;; rather than copying. Measured faster than a
-                                ;; transient vector AND faster than an arity
-                                ;; specialised per path count -- see the
-                                ;; docstring.
-                                (let [out (object-array n-paths)]
-                                  (dotimes [i n-paths]
-                                    (let [pi (aget ^objects (if split? compiled wrapped) i)
-                                          off (walk-path r root
-                                                         (aget ^objects pi 0)
-                                                         (aget ^objects pi 1))]
-                                      (aset out i (if (neg? off) not-found (.readFrom r off)))))
-                                  (clojure.lang.LazilyPersistentVector/createOwning out)))))))
+                                (if (and (= 0xD9 (.byteAt r root))
+                                         (= 0x01 (.byteAt r (+ root 1)))
+                                         (= 0x00 (.byteAt r (+ root 2))))
+                                  ;; A STRINGREF ITEM IS REALISED, NOT REFUSED.
+                                  ;; The compiled walker cannot navigate one --
+                                  ;; it reads the tag-256 head's argument as an
+                                  ;; entry count and runs off the end -- but
+                                  ;; boring can simply DECODE it, which is what
+                                  ;; `nav` does for the same shape, and the
+                                  ;; answer is right. Slow, per row, and correct
+                                  ;; beats a refusal: a store holds a mix of
+                                  ;; encodings indefinitely and the caller did
+                                  ;; not choose which rows are old.
+                                  ;;
+                                  ;; I had this backwards and shipped a guard
+                                  ;; that REFUSED rows boring answers correctly.
+                                  (let [v (.readFrom r root)
+                                        out (object-array n-paths)]
+                                    (dotimes [i n-paths]
+                                      (aset out i (let [x (clojure.core/get-in v (nth paths i) ::none)]
+                                                    (if (identical? ::none x) not-found x))))
+                                    (clojure.lang.LazilyPersistentVector/createOwning out))
+                                  ;; An object array filled in place, then handed
+                                  ;; to `createOwning`, which takes ownership
+                                  ;; rather than copying. Measured faster than a
+                                  ;; transient vector AND faster than an arity
+                                  ;; specialised per path count -- see the
+                                  ;; docstring.
+                                  (let [out (object-array n-paths)]
+                                    (dotimes [i n-paths]
+                                      (let [pi (aget ^objects (if split? compiled wrapped) i)
+                                            off (walk-path r root pi)]
+                                        (aset out i (if (neg? off) not-found (.readFrom r off)))))
+                                    (clojure.lang.LazilyPersistentVector/createOwning out))))))))
              ;; Two step functions rather than one branching on `keys?` per row.
              step (if keys?
                     (fn [acc kb kv dv ar]

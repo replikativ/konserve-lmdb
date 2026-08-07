@@ -283,9 +283,18 @@
                  (finally (s/release-store store)))))
         (finally (delete-dir (File. path)))))))
 
-(deftest project-names-a-blob-written-before-the-switch
-  (testing "the encodings interoperate on read, so a store can hold both --
-            which makes this a per-key condition, not a store-level one"
+(deftest project-answers-a-blob-written-before-the-switch
+  (testing "the encodings interoperate on read, so a store can hold both.
+
+            This test used to assert that `project` REFUSED such a blob, and
+            that premise was false: `boring.nav` stands on the stringref tag,
+            has no view for it, falls back to realising the item, and returns
+            the correct value. The refusal was a guard added on the strength of
+            a claim nobody had checked -- so it rejected rows boring answers
+            correctly, and this test locked that in.
+
+            Slower per row, because realising is a decode. Correct, which is
+            what a caller who did not choose which rows are old needs."
     (let [path (tmp-path)]
       (try
         (let [store (s/connect-store path :navigable? false)]
@@ -296,12 +305,13 @@
             (k/assoc store :new {:v 2} {:sync? true})
             (is (= {:v 1} (k/get store :old nil {:sync? true}))
                 "the old blob still decodes")
-            (let [e (try (doall (s/project store {} [:v])) nil (catch Exception e e))]
-              (is (some? e))
-              (is (re-find #"before this store was navigable" (ex-message e)))
-              (is (= :old (:key (ex-data e))) "and it says WHICH key"))
+            (is (= #{[:old 1] [:new 2]} (set (s/project store {} [:v])))
+                "and project answers BOTH encodings")
+            (is (= #{1 2} (s/project-reduce store {:keys? false} [[:v]]
+                                            (fn [acc [v]] (conj acc v)) #{}))
+                "as does project-reduce")
             (finally (s/release-store store))))
-        (finally (delete-dir (File. path)))))))
+        (finally (delete-dir (File. ^String path)))))))
 
 (deftest a-migrated-store-is-navigable-and-can-project
   (testing "detect-format! reads every flag from the MARKER and nowhere else,
