@@ -374,10 +374,22 @@
 (deftest expired-pin-stops-holding-the-watermark
   (testing "without a lease one leaked pin freezes collection forever, and
             since LMDB never returns space that is unrecoverable"
-    (let [reg (v/pin-registry {:max-pin-age-ms 1})]
+    ;; THE LEASE MUST OUTLIVE THE FIRST ASSERTION, and at 1 ms it did not.
+    ;; This test wants a pin that is alive on line one and lapsed on line
+    ;; three, so the lease is a race against everything between them -- a
+    ;; safepoint, a JIT compilation, the scheduler. It lost roughly one run in
+    ;; ten, as `expected 10, actual 100`: `watermark` returns the value it is
+    ;; passed once nothing holds it, so an already-expired pin answers 100.
+    ;;
+    ;; 250 ms of headroom for the live assertion instead of 1, and a sleep past
+    ;; it for the lapsed one. `now-ms` reads the system clock directly
+    ;; (versioned.clj:90) and nothing injects it, so the margin IS the fix;
+    ;; making this deterministic would mean threading a clock through
+    ;; `pin-registry`, which is a change to production code to suit a test.
+    (let [reg (v/pin-registry {:max-pin-age-ms 250})]
       (v/with-pin [pin reg 10]
         (is (= 10 (v/watermark reg 100)))
-        (Thread/sleep 30)
+        (Thread/sleep 300)
         (is (= 100 (v/watermark reg 100)) "the lease lapsed, GC may proceed")
         (is (v/expired? pin))))))
 
