@@ -211,6 +211,41 @@
   [env k]
   (first (group-scan env k (kk/group-upper-bound k) 1 true)))
 
+(defn live-in-txn?
+  "Whether `k` has a live -- present, not tombstoned -- newest version, read
+   THROUGH `txn` rather than through a transaction of its own.
+
+   `latest` opens its own read transaction, which makes it useless for deciding
+   what a write is about to do: between that read and the write, another writer
+   can commit, and the write then lands on top of a value the read never saw.
+   `-multi-dissoc` did exactly this and reported `false` -- key absent -- for
+   keys whose freshly written values its own tombstone then shadowed. Measured
+   under contention: 22 of 400.
+
+   Read through the write transaction there is no window. LMDB serialises
+   writers, so once the transaction is open nothing else can commit; and
+   because it is the WRITE transaction rather than a nested read, it also sees
+   the tombstones this same batch has already appended -- so a key listed twice
+   in one call reports honestly the second time."
+  [txn k]
+  (let [prefix (kk/group-prefix k)
+        upper (kk/group-upper-bound k)]
+    (n/with-cursor [cur txn]
+      (n/with-cursor-scope [ar kv dv]
+        ;; Seek to just past the group and step back once: the newest version
+        ;; is the last entry below `upper`. Same dance as a reverse scan-chunk.
+        (let [found (if (n/cursor-get! cur ar kv dv n/MDB_SET_RANGE upper)
+                      (n/cursor-get! cur ar kv dv n/MDB_PREV nil)
+                      (n/cursor-get! cur ar kv dv n/MDB_LAST nil))]
+          (boolean
+           (when found
+             (let [kb (n/read-mdb-val kv)]
+               ;; Below the group prefix means the group is empty and we have
+               ;; stepped into the previous key's versions.
+               (and (>= (n/ubcmp kb prefix) 0)
+                    (< (n/ubcmp kb upper) 0)
+                    (not (tombstone? (n/read-mdb-val dv))))))))))))
+
 (defn as-of
   "The newest version of `k` at or below `pin`, or nil.
 

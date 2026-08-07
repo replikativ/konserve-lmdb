@@ -17,6 +17,7 @@
             [konserve.core :as k]
             [konserve-lmdb.store :as s]
             [konserve-lmdb.native :as n]
+            [konserve-lmdb.keys :as kk]
             [boring.core :as boring])
   (:import [java.io File]
            [java.util UUID]))
@@ -280,3 +281,19 @@
                     (str label " names which key"))))
             (finally (s/release-store store))))
         (finally (delete-dir (File. ^String path)))))))
+
+(deftest a-damaged-row-names-itself
+  (testing "every other read path wraps its decode and reports the key. `-keys`
+            did not, so one corrupt blob failed the WHOLE enumeration with a
+            bare byte-offset message -- and `-keys` is konserve's GC path, so
+            the store became un-enumerable and un-collectable with nothing
+            saying which row to remove."
+    (with-store [store :navigable? true]
+      (doseq [i (range 10)] (k/assoc store [:u i] {:n i} {:sync? true}))
+      ;; truncate one blob to a header that promises more than is there
+      (n/lmdb-put (:env store) (kk/store-key [:u 4])
+                  (byte-array [(unchecked-byte 0x1C) 0 0 0 (unchecked-byte 200)]))
+      (let [e (try (k/keys store {:sync? true}) nil (catch Exception e e))]
+        (is (some? e) "the damaged row must be reported, not skipped")
+        (is (= :konserve-lmdb/undecodable-value (:type (ex-data e))))
+        (is (= [:u 4] (:key (ex-data e))) "and it says WHICH row")))))

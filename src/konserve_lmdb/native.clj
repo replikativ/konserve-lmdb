@@ -250,10 +250,17 @@
    us/row against 0.148 for the same lookup without them. This is allocated
    once instead.
 
-   It carries no more danger than the per-row form it replaces. Both trust the
-   caller's address and length completely: `reinterpret` is an unsafe
-   assertion, not a check, so a wrong size reads arbitrary memory either way.
-   The only difference is where the object lives."
+   IT IS NOT AS SAFE AS THE FORM IT REPLACES, and the earlier claim here that
+   it was is wrong. Both trust the ADDRESS equally -- `reinterpret` is an
+   unsafe assertion, not a check. They differ on the LENGTH: the per-row form
+   re-established a bound of exactly `size` on every row, so a read past it
+   raised IndexOutOfBoundsException; this one bounds nothing, and the same read
+   is a SIGSEGV that takes the JVM with it. Verified both ways.
+
+   That is acceptable HERE, and only because both call sites carry their own
+   explicit bound -- `copy-mdb-val!` checks `size` against the destination and
+   `ubcmp-mdb-val` reads at most `min(size, probe-length)` bytes. A new caller
+   must bring its own bound; there is no longer one to inherit."
   (.reinterpret (MemorySegment/ofAddress 0) Long/MAX_VALUE))
 
 (defn ubcmp-mdb-val
@@ -268,14 +275,23 @@
         adr (mem/read-long mdb-val-seg 8)
         bn (alength b)
         n (min size bn)]
-    (loop [i 0]
-      (if (= i n)
-        (Long/compare size bn)
-        (let [x (bit-and (.get all-memory ValueLayout/JAVA_BYTE (+ adr i)) 0xff)
-              y (bit-and (aget b i) 0xff)]
-          (if (= x y)
-            (recur (inc i))
-            (Long/compare x y)))))))
+    ;; GUARD THE NON-POSITIVE SIZE, which every other reader here carries and
+    ;; this one had lost. With a negative size `n` is negative, `(= i n)` never
+    ;; fires, and the loop walks forward from `adr` with no segment bound --
+    ;; `all-memory` has none to give. Unreachable today, since this is only ever
+    ;; applied to a cursor's key slot and an LMDB key is never empty, but the
+    ;; old per-row `reinterpret` refused a negative size before reading a byte
+    ;; and that protection should not silently disappear.
+    (if-not (pos? size)
+      (Long/compare size bn)
+      (loop [i 0]
+        (if (= i n)
+          (Long/compare size bn)
+          (let [x (bit-and (.get all-memory ValueLayout/JAVA_BYTE (+ adr i)) 0xff)
+                y (bit-and (aget b i) 0xff)]
+            (if (= x y)
+              (recur (inc i))
+              (Long/compare x y))))))))
 
 (defn copy-mdb-val!
   "Copy an MDB_val's bytes into `dst` at offset 0. Returns the length.

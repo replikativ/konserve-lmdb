@@ -253,11 +253,28 @@
   five header bytes cost less than a map head plus the two tag-27 keyword keys
   `:meta` and `:value`, which are about nine bytes each.
 
-  The alternative considered was a second LMDB key holding the metadata
-  (doc/plan-split-meta.md). It reaches the same read speed and costs a second
-  B-tree entry per value, a second put per write in a distant subtree, twice
-  the keys, +5% on disk, and a rewrite of versioned GC, tombstones and all
-  three delete paths. This costs five bytes."
+  The alternative considered was a second LMDB key holding the metadata. It
+  reaches the same read speed and costs a second B-tree entry per value, a
+  second put per write in a distant subtree, twice the keys, +5% on disk, and a
+  rewrite of versioned GC, tombstones and all three delete paths. This costs
+  five bytes.
+
+  ## What a corrupted length does
+
+  THE LENGTH HAS NO REDUNDANCY. Flip a byte in it and the value item is looked
+  for at the wrong offset, where the reader finds whatever is there. The paths
+  do not agree on the result, and that is inherent rather than a defect to fix:
+
+    k/get      a plausible WRONG VALUE
+    scan       succeeds, wrong value
+    project    succeeds, wrong value
+    fold       :boring/truncated-input
+
+  Same bytes, two outcomes, because `fold` walks with probes that must match
+  and the others decode whatever begins at the offset. Detecting this would
+  mean a checksum, which is a real option but not a free one, and LMDB does not
+  provide one underneath. Callers who need corruption DETECTION rather than
+  corruption tolerance should be told to put it in the value."
   0x1C)
 
 (def ^:const split-header-size
@@ -280,9 +297,14 @@
   unindexed one on a source read once, which is every read here.
 
   Trusting it is right for this store specifically: it owns every byte it
-  reads, LMDB checksums its own pages, and a blob arrives from the mapping
-  rather than from a user. With it, an index goes from 6.7x slower to ~20%
-  faster above roughly a thousand entries per container."
+  writes, and a blob arrives from its own mapping rather than from a user.
+  With it, an index goes from 6.7x slower to ~20% faster above roughly a
+  thousand entries per container.
+
+  This reason used to have a third clause -- that LMDB checksums its own pages.
+  IT DOES NOT. No page checksums, no data checksums; it is a documented
+  non-feature. The argument stands on the other two, so nothing here changes,
+  but a reason that is not true is worse than one fewer reason."
   [store]
   {:registry (or (:registry store) (boring/tag-registry))
    :trust-index :trusted})
@@ -556,8 +578,13 @@
    (cond
      ;; Split: one item at a fixed offset. No navigation, no context, and
      ;; nothing about the value is touched -- not even its length.
+     ;; `blob` DIRECTLY, not `blob-bytes`. `decode-at` takes a ByteSource, so
+     ;; copying first threw away the entire point of the row-fn: measured over
+     ;; 32 KB documents, 39.8 KB allocated per row through the copy against
+     ;; 8.0 KB reading the mapping, and it scales with document size -- the one
+     ;; axis this path was changed to be flat on.
      (split? blob)
-     (boring/decode-at (blob-bytes blob) split-header-size (boring-opts store))
+     (boring/decode-at blob split-header-size (boring-opts store))
 
      ;; The legacy meta-only decoder reads through the GLOBAL decoder and has no
      ;; access to a store's `:type-handlers`, so a meta map holding a
@@ -882,11 +909,18 @@
                    ;; caller believed was gone. konserve's GC sweep is
                    ;; `k/keys` then `multi-dissoc`, so this was the whole of
                    ;; GC failing quietly on a versioned store.
-                   (let [present (mapv #(some? (current-value-bytes this %)) keys)]
-                     (n/with-write-txn [txn env]
-                       (doseq [key keys]
-                         (v/delete! txn key (next-sequence! txn))))
-                     (zipmap keys present))
+                   ;; PRESENCE IS READ INSIDE THE TRANSACTION. Reading it
+                   ;; first, through `current-value-bytes`, left a window in
+                   ;; which another writer could commit a value that this
+                   ;; call's tombstone then shadowed -- so the map said `false`
+                   ;; for keys it had just destroyed. Measured under
+                   ;; contention: 22 of 400. See `v/live-in-txn?`.
+                   (n/with-write-txn [txn env]
+                     (reduce (fn [acc key]
+                               (let [live? (v/live-in-txn? txn key)]
+                                 (v/delete! txn key (next-sequence! txn))
+                                 (assoc acc key live?)))
+                             {} keys))
                    (let [key-bytes-vec (mapv #(encode-key key-format %) keys)
                          results (n/lmdb-multi-del env key-bytes-vec)]
                      ;; Maps back BY BYTE-ARRAY IDENTITY: `results` is keyed by
@@ -919,6 +953,24 @@
                  ;; `store-decode-meta`, which reads the front of the blob
                  ;; instead of all of it.
                  (let [ctx (nav-ctx this)
+                       ;; A DAMAGED ROW MUST NAME ITSELF. Every other read path
+                       ;; wraps its decode and reports the key -- `-get-in`,
+                       ;; `scan`, `project` all do -- and this one did not, so a
+                       ;; single corrupt blob failed the WHOLE enumeration with
+                       ;; a bare byte-offset message. That is konserve's GC path:
+                       ;; the store becomes both un-enumerable and
+                       ;; un-collectable, and nothing says which row to remove.
+                       read-meta (fn [kb blob]
+                                   (try (store-decode-meta this blob ctx)
+                                        (catch Exception e
+                                          (throw (ex-info
+                                                  (str "Could not read the metadata at key "
+                                                       (pr-str (decode-key key-format kb))
+                                                       ". The blob is damaged or was not "
+                                                       "written by this store; k/keys "
+                                                       "cannot enumerate past it.")
+                                                  {:type :konserve-lmdb/undecodable-value
+                                                   :key (decode-key key-format kb)} e)))))
                        ;; Bounded rather than filtered: an unbounded scan stops
                        ;; BEFORE the reserved space, so the format marker and
                        ;; the sequence counter are excluded by the bound and not
@@ -943,17 +995,14 @@
                               ;; making GC observably change `-keys` output.
                               (->> (scan-entries env base)
                                    dedupe-versions
-                                   (map (fn [[kb vb]]
-                                          [kb (store-decode-meta this vb ctx)])))
+                                   (map (fn [[kb vb]] [kb (read-meta kb vb)])))
                               ;; Unversioned: the metadata is read straight off
                               ;; LMDB's mapping and only the finished map
                               ;; escapes the transaction. Worth 18.1 -> 9.5
                               ;; us/row at 32 KB documents, where the copy is
                               ;; the whole document and the answer is 68 bytes.
                               (scan-entries
-                               env (assoc base :row-fn
-                                          (fn [_kb src]
-                                            (store-decode-meta this src ctx)))))]
+                               env (assoc base :row-fn read-meta)))]
                    (->> rows
                         (map (fn [[^bytes kb meta]]
                                {:key (decode-key key-format kb)
