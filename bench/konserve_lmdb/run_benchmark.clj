@@ -141,10 +141,23 @@
         (store/release-store s)))))
 
 (defn bench-direct-multi-put [path kvs]
-  (let [s (store/connect-store path)]
+  (let [s (store/connect-store path)
+        ;; ENCODED FIRST. `store/multi-put` takes [key value-BYTES] pairs -- the
+        ;; Direct API is bytes-in/bytes-out, which is why every other benchmark
+        ;; here goes through `dput`/`buf/encode`. This one handed it the raw
+        ;; test-data maps, so `fill-mdb-val` got a PersistentArrayMap where it
+        ;; wanted a byte array and the whole suite died at the third stage --
+        ;; after "native batch" printed, so the run looked healthy until it
+        ;; stopped.
+        ;;
+        ;; Outside the timed body, matching `bench-native-batch-put`, which
+        ;; pre-encodes into `kv-encoded` for the same reason: these two are
+        ;; compared against each other, and a batch write is what is being
+        ;; measured, not the codec.
+        kv-encoded (mapv (fn [[k v]] [k (buf/encode v)]) kvs)]
     (try
       (let [mean-us (bench-and-report "direct multi-put"
-                      #(store/multi-put s kvs))]
+                      #(store/multi-put s kv-encoded))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
