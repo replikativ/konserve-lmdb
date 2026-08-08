@@ -644,7 +644,7 @@
      :else
      (or (when ctx
            (try
-             (when-let [cur (clojure.core/get (nav/source blob ctx) :meta)]
+             (when-let [cur (clojure.core/get (nav/root blob ctx) :meta)]
                (nav/value cur))
              (catch Exception _ nil)))
          ;; Only reached for an unnavigable blob or one with no `:meta` at all,
@@ -1653,7 +1653,7 @@
                                ;; walkers of its own, and both got an integer
                                ;; step wrong in different directions. Borrowing
                                ;; boring's is how that stops recurring.
-                               (nav/walk (nav/source-at src root ctx)
+                               (nav/walk (nav/cursor src root ctx)
                                          (if split? path wrapped-path))
                                (catch Exception e
                                  ;; Almost always a blob written before the
