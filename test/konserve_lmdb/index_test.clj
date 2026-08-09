@@ -53,7 +53,7 @@
   [store]
   (let [bs (#'s/current-value-bytes store :doc)
         opts (#'s/boring-opts store)
-        c (nav/source-at bs (#'s/value-offset bs) opts)
+        c (nav/cursor bs (#'s/value-offset bs) opts)
         ^Reader r (.rdr ^boring.nav.Nav (.nav ^boring.nav.Cursor c))
         idx (#'nav/nav-idx (.nav ^boring.nav.Cursor c))
         before (.skips r)

@@ -289,22 +289,24 @@
 (defn- boring-opts
   "Encode/decode options for this store.
 
-  `:trust-index :trusted` skips boring's per-node index validation. That check
-  exists to catch a data section spliced under a foreign footer -- a threat
-  about files of unknown provenance -- and it costs a FULL CONTAINER WALK per
-  node, which is exactly the work an index exists to avoid. Measured in boring:
-  47 us of a node's ~50 us, making an indexed lookup 6.7x SLOWER than an
-  unindexed one on a source read once, which is every read here.
+  `:trust-index :trusted` NO LONGER SELECTS ANYTHING. boring removed per-node
+  index validation entirely -- the index is a trust boundary there now, and
+  there is one read path rather than two. The key is kept because boring keeps
+  it: removing an option key silently no-ops rather than failing, so it is a
+  documented no-op on both sides instead of a hole.
 
-  Trusting it is right for this store specifically: it owns every byte it
-  writes, and a blob arrives from its own mapping rather than from a user.
-  With it, an index goes from 6.7x slower to ~20% faster above roughly a
-  thousand entries per container.
+  What it USED to buy, recorded because the reasoning is why boring's default
+  changed: validation cost a FULL CONTAINER WALK per node, which is exactly the
+  work an index exists to avoid -- 47 us of a node's ~50 us, making an indexed
+  lookup 6.7x SLOWER than an unindexed one on a source read once, which is
+  every read here. Trusting it was right for this store specifically, because
+  it owns every byte it writes and a blob arrives from its own mapping rather
+  than from a user. boring then made that the only behaviour.
 
-  This reason used to have a third clause -- that LMDB checksums its own pages.
-  IT DOES NOT. No page checksums, no data checksums; it is a documented
-  non-feature. The argument stands on the other two, so nothing here changes,
-  but a reason that is not true is worse than one fewer reason."
+  The argument used to have a third clause -- that LMDB checksums its own
+  pages. IT DOES NOT. No page checksums, no data checksums; it is a documented
+  non-feature. Nothing depended on it, but a reason that is not true is worse
+  than one fewer reason."
   [store]
   {:registry (or (:registry store) (boring/tag-registry))
    :trust-index :trusted})
@@ -1639,29 +1641,82 @@
                  ;; `n/scan-chunk` states for a row-fn: the source is bound to
                  ;; the scan's arena and reading it afterwards raises
                  ;; IllegalStateException.
-                 (fn [kb src]
-                   (let [split? (split? src)
-                         root (if split? (value-offset src) 0)
-                         cur (try
-                               ;; `nav/walk`, not a hand-rolled reduce over
-                               ;; `get`. It is the same answers -- boring pins
-                               ;; that -- without an intermediate cursor per
-                               ;; step, and it CONSULTS THE INDEX at every step,
-                               ;; which nothing written here could do.
-                               ;;
-                               ;; This namespace has now had two different
-                               ;; walkers of its own, and both got an integer
-                               ;; step wrong in different directions. Borrowing
-                               ;; boring's is how that stops recurring.
-                               (nav/walk (nav/cursor src root ctx)
-                                         (if split? path wrapped-path))
-                               (catch Exception e
-                                 ;; Almost always a blob written before the
-                                 ;; store became navigable. Stores mix freely
-                                 ;; on read, so this is a per-key condition
-                                 ;; rather than a store-level one.
-                                 (unnavigable-value! (decode-key kf kb) e)))]
-                     (if cur (nav/value cur) not-found)))))))
+                 ;; ONE SOURCE FOR THE WHOLE SCAN, re-pointed per row.
+                 ;;
+                 ;; A store hands out a fresh blob per row, so building a source
+                 ;; per row is a source per row -- and once the lookup itself
+                 ;; became allocation-free that was ALL a projection allocated.
+                 ;; `nav/re-point!` reuses the Reader, the Nav, the probe cache
+                 ;; and the root cursor, so a million rows build one of each.
+                 ;;
+                 ;; Safe across rows because the row-fn realises before it
+                 ;; returns -- `n/scan-chunk`'s contract -- so nothing survives
+                 ;; the mapping it was read from, and re-pointing is what makes
+                 ;; the next row's bytes the ones being read.
+                 (let [reuse (volatile! nil)]
+                   (fn [kb src]
+                     (let [split? (split? src)
+                           root (if split? (value-offset src) 0)
+                           c (try
+                               (if-let [c @reuse]
+                                 (nav/re-point! c src)
+                                 (vreset! reuse (nav/cursor (nav/source src ctx) 0)))
+                               (catch clojure.lang.ExceptionInfo e
+                                 ;; A STRINGREF BLOB CANNOT SHARE THE REUSED
+                                 ;; READER. Its references resolve against a
+                                 ;; table built while decoding, and a
+                                 ;; re-pointed Reader still holds the PREVIOUS
+                                 ;; blob's -- so boring refuses rather than
+                                 ;; resolving against the wrong one.
+                                 ;;
+                                 ;; Such a blob is still navigable: nav has no
+                                 ;; view for the tag, falls back to realising
+                                 ;; it, and answers correctly. So it gets a
+                                 ;; source of its own rather than a refusal --
+                                 ;; a store holds a mix of encodings
+                                 ;; indefinitely and the caller did not choose
+                                 ;; which rows are old.
+                                 (if (= :boring/stringref-not-navigable
+                                        (:type (ex-data e)))
+                                   (nav/cursor (nav/source src ctx) 0)
+                                   (throw e))))
+                           off (try
+                                 ;; `nav/walk-from`, not a hand-rolled reduce
+                                 ;; over `get`. Same answers -- boring pins that
+                                 ;; by property against `walk` -- with no cursor
+                                 ;; per step and none for the result, and it
+                                 ;; CONSULTS THE INDEX at every step, which
+                                 ;; nothing written here could do.
+                                 ;;
+                                 ;; This namespace has now had two different
+                                 ;; walkers of its own, and both got an integer
+                                 ;; step wrong in different directions. Borrowing
+                                 ;; boring's is how that stops recurring.
+                                 (nav/walk-from c root
+                                                (if split? path wrapped-path))
+                                 (catch Exception e
+                                   ;; Almost always a blob written before the
+                                   ;; store became navigable. Stores mix freely
+                                   ;; on read, so this is a per-key condition
+                                   ;; rather than a store-level one.
+                                   (unnavigable-value! (decode-key kf kb) e)))]
+                       ;; -1 IS ABSENT; -2 MEANS "there, but no offset names
+                       ;; it". The second is how an older stringref blob reads:
+                       ;; nav has no view for the tag, so it REALISES rather
+                       ;; than pointing, and there is nothing to return an
+                       ;; offset for. `walk` hands the value over directly, so
+                       ;; that is the fallback -- slower, and only for the rows
+                       ;; that need it. Treating -2 as absent would answer
+                       ;; not-found for a key that is present, which is the
+                       ;; bug class this store has had twice.
+                       (cond
+                         (= -2 (long off))
+                         (let [cur (nav/walk (nav/cursor c root)
+                                             (if split? path wrapped-path))]
+                           (if cur (nav/value cur) not-found))
+
+                         (neg? (long off)) not-found
+                         :else (nav/value-at c off)))))))))
 
 ;;; Folding
 ;;;
