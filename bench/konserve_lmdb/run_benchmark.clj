@@ -17,6 +17,8 @@
             [datalevin.binding.cpp]
             [datalevin.lmdb :as dl]
             [criterium.core :as crit]
+            [clojure.java.shell :as shell]
+            [clojure.string :as str]
             [clojure.java.io :as io])
   (:import [java.io File]
            [java.util UUID]))
@@ -260,6 +262,18 @@
   (println "╚══════════════════════════════════════════════════════════════════════╝")
   (println "")
   (println (format "Entries: %d, Value size: ~50 bytes (map with UUID, timestamp, counter)" n))
+  ;; THE POWER PROFILE, for the reason the other harnesses print it: a governor
+  ;; change moves these numbers by ~3x. The previous published table recorded no
+  ;; profile, so when it was re-run every arm INCLUDING datalevin came out ~3x
+  ;; lower and there was no way to tell a machine-state change from a
+  ;; regression. Ratios survived that; absolutes did not.
+  (println (format "Power profile: %s/%s"
+                   (try (str/trim
+                         (:out (shell/sh "powerprofilesctl" "get")))
+                        (catch Throwable _ "?"))
+                   (try (str/trim
+                         (slurp "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
+                        (catch Throwable _ "?"))))
   (println "")
 
   (let [test-data (gen-test-data n)

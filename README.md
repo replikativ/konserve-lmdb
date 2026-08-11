@@ -594,20 +594,31 @@ Benchmarks comparing konserve-lmdb against datalevin's raw KV API.
 
 **Test setup**: 1000 entries, ~50 bytes per value (map with UUID, timestamp, counter)
 
-> **These KV numbers predate format v2 and have not been re-measured against
-> it.** v2 changed the key encoding and the on-disk layout, so the put/get
-> figures below should be treated as indicative until re-run. The Direct API's
-> code path is believed unchanged, but "believed" is not "measured". Re-run
-> with `clojure -M:bench` on an otherwise idle machine — criterium's numbers
-> move substantially under background load.
+Re-measured against format v2, on `power-saver`:
 
-| Operation   | Native | Direct | Konserve | Datalevin |
-|-------------|--------|--------|----------|-----------|
-| Single Put  | 557K   | 448K   | 232K     | 347K      |
-| Single Get  | 1.43M  | 1.06M  | 699K     | 768K      |
-| Batch Put   | 3.52M  | 1.31M  | 375K     | 893K      |
+| Operation   | Native | Direct | Konserve | Datalevin | Direct vs Datalevin |
+|-------------|--------|--------|----------|-----------|---------------------|
+| Single Put  | 198K   | 163K   | 58.0K    | 120K      | 1.36x |
+| Single Get  | 514K   | 444K   | 316K     | 320K      | 1.39x |
+| Batch Put   | 1.19M  | 861K   | 88.5K    | 348K      | 2.48x |
 
 *Operations per second, measured with criterium*
+
+> **Do not compare these against the previously published table** (557K / 1.43M
+> / 3.52M for Native). Every arm came out ~3x lower on re-measurement —
+> **including datalevin, which we did not change** — so what moved is the
+> machine, not the store. The old table recorded no CPU power profile and was
+> almost certainly taken on `performance`; this one is on `power-saver`. The
+> harness now prints the profile so this cannot recur.
+>
+> What IS comparable across the two runs is the ratios, and they hold: Direct
+> beat datalevin on all three operations then and does now, by a wider margin on
+> batch put (1.47x → 2.48x).
+>
+> One thing worth a look: the **Konserve API's** share of Direct fell (batch put
+> was 29% of Direct, now 10%). That may be real — metadata tracking now goes
+> through boring — or it may be the same machine-state effect amplified. It has
+> not been isolated.
 
 **Key findings**:
 - **Direct API is faster than datalevin** for all operations
