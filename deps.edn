@@ -42,6 +42,16 @@
                 :jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Xmx4g"]
                 :main-opts ["-m" "konserve-lmdb.jsonb-compare"]}
 
+  ;; ONE KNOB: how many CBOR items sit before the probed field. Measures where
+  ;; the indexed and unindexed curves cross, and where both cross Postgres.
+  ;; See konserve-lmdb.crossover.
+  :bench-crossover {:extra-paths ["bench"]
+                    :extra-deps {com.github.seancorfield/next.jdbc {:mvn/version "1.3.1070"}
+                                 org.postgresql/postgresql {:mvn/version "42.7.8"}
+                                 org.clojure/data.json {:mvn/version "2.5.0"}}
+                    :jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Xmx4g"]
+                    :main-opts ["-m" "konserve-lmdb.crossover"]}
+
   ;; Composite query -- narrow by an indexed field, then project one that is
   ;; not. See konserve-lmdb.composite-compare.
   :bench-composite {:extra-paths ["bench"]

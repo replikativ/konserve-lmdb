@@ -12,8 +12,13 @@ A high-performance [LMDB](https://www.symas.com/lmdb) backend for [konserve](htt
 ## Features
 
 - **Zero-copy reads** via LMDB's memory-mapped architecture
-- **Custom binary encoding** optimized for speed (faster than Fressian/Nippy for common types)
+- **CBOR on the wire** via [boring](https://github.com/replikativ/boring) — an
+  interchange format any CBOR reader consumes, not a private encoding
+- **Projection**: read one field out of a range of values without decoding them
+  ([below](#projection-reading-one-field-without-decoding-the-blob)) — 49x
+  PostgreSQL JSONB on the case it is built for
 - **Two API levels**: Full konserve compatibility or Direct API for maximum performance
+- **Ordered access**: range scans over the primary keyspace (format v2)
 - **Lock-free operations**: LMDB provides MVCC, no application-level locking needed
 - **Extensible type handlers** for custom serialization
 
@@ -213,6 +218,102 @@ Two things worth knowing:
   keys sort by (type, length, content), so `"z"` sorts after `"aa"` and
   negative integers sort last.
 
+### Projection (reading one field without decoding the blob)
+
+`project` walks a key range and pulls one field out of each stored value
+**without materialising the value**. The store's Range picks the rows;
+[boring](https://github.com/replikativ/boring)'s navigator picks the columns.
+
+```clojure
+(require '[konserve-lmdb.store :as s])
+
+(def store (s/connect-store "/tmp/db" :navigable? true :index 16))
+
+;; [user-key projected] for every key under the prefix
+(s/project store {:prefix ["user"]} [:profile :address :city])
+
+;; several fields in one pass, reduced as it goes
+(s/project-reduce store {:prefix ["user"]} [[:profile :city] [:revenue]]
+                  (fn [acc _k [city revenue]]
+                    (update acc city (fnil + 0.0) revenue))
+                  {})
+```
+
+`path` is a `get-in`-style path; an integer step indexes a vector. Both refuse
+on a store that is not navigable rather than quietly falling back to a full
+decode, because a silent fallback turns the whole point of the call into a
+performance mystery.
+
+#### The two options, and what they cost
+
+| option | wire | navigable | size |
+|---|---|---|---|
+| *(default)* | stringref | no | 1.00 |
+| `:navigable? true` | plain | yes | ~1.17 |
+| `:navigable? true :index N` | plain + index frame | yes, with jumps | ~0.73 |
+
+`:index N` is the **stride** — how many entries share one index anchor. It also
+re-enables stringref for the value, which is why an indexed blob comes out
+*smaller* than a navigable one: measured 5245 B against 7229 B on a crawled-page
+record, 27% less.
+
+#### When it wins, and when it does not
+
+The cost of reaching a field is proportional to the number of CBOR items
+**before** it, because a CBOR container carries an element count rather than a
+byte length — so stepping over a value means walking its subtree. An index
+replaces that walk with a jump.
+
+So the rule is about **field position and document size**, not about document
+count:
+
+- **A field near the front** is nearly free with or without an index.
+- **A field behind bulk** — after a large array or map — costs the whole bulk
+  without an index, and roughly nothing with one.
+- **Small documents** gain little; the index frame has to be opened.
+- **Touching every field** is faster with `konserve/get` and a plain decode.
+  Projection pays per lookup what a decode pays once.
+
+Measured, 300 rows, a record whose probed field sits *after* a `pad`-element
+array, ZFS, `power-saver` pinned:
+
+| pad | no index | `:index 16` |
+|---|---|---|
+| 400 | 10.15 ms | 3.61 ms |
+| 3000 | 55.99 ms | **1.48 ms** |
+
+The indexed cost barely moves as the document grows 400x, because it stops
+tracking document size at all.
+
+#### Against PostgreSQL JSONB
+
+Same records, same machine, `count(doc->'tail'->>'city')` against
+`project`, comparing Postgres' own `EXPLAIN ANALYZE` execution time (the JDBC
+round trip is not a property of JSONB and floors around 14 ms here):
+
+| pad | ours | Postgres | |
+|---|---|---|---|
+| 400 | 3.61 ms | 24.34 ms | 6.7x |
+| 3000 | 1.48 ms | 73.07 ms | **49.5x** |
+
+**The advantage is not better navigation.** JSONB is, if anything, structurally
+better at it: its `JEntry` array stores a length per element with an absolute
+offset every 32nd, so stepping over a value is a pointer add, and it
+binary-searches sorted object keys. Two designs converging is evidence ours is
+sane, not that it is faster.
+
+The advantage is that **we never materialise the document**. `PG_GETARG_JSONB_P`
+is a full detoast — there is no `DETOAST_DATUM_SLICE` on any of the path entry
+points in `jsonfuncs.c` — so every extraction decompresses and rebuilds the
+whole value before its O(1) navigation runs. Its cost tracks document size
+whatever field you asked for; ours tracks how much sits in front of that field.
+The index is what keeps the second number from growing.
+
+Reproduce with `clojure -M:bench-jsonb` and `clojure -M:bench-composite`; both
+print the filesystem and the CPU power profile they ran under, because a
+governor change between two arms moves the numbers more than most of the
+effects being measured.
+
 ### Versioned Stores (experimental)
 
 Opt in at creation. Writes then **append a new version** instead of overwriting,
@@ -352,6 +453,20 @@ Swap and delete the source once you are satisfied.
    :type-handlers registry})  ; Custom type handlers
 ```
 
+**Store options** (to `connect-store`):
+
+- `:navigable? true` — store values so `project` can read a field without
+  decoding the value. Costs ~17% more bytes on its own.
+- `:index N` — additionally seal an index frame with stride `N`, so reaching a
+  field behind bulk becomes a jump rather than a walk. Re-enables stringref for
+  the value, so the blob comes out ~27% **smaller** than plain navigable. Prefer
+  16 over 1: measured 1.48 ms against 3.35 for the same scan, with a smaller
+  blob. See [Projection](#projection-reading-one-field-without-decoding-the-blob).
+- `:index-min N` — smallest container that earns an index node. Leave it unset;
+  boring's default is chosen from measurement and this store used to override it
+  with a value that excluded the one container that mattered.
+- `:type-handlers` — a boring registry for custom types.
+
 **Environment Flags:**
 
 - `n/MDB_NORDAHEAD` - Don't use read-ahead; reduces memory pressure for large datasets
@@ -445,6 +560,13 @@ Benchmarks comparing konserve-lmdb against datalevin's raw KV API.
 
 **Test setup**: 1000 entries, ~50 bytes per value (map with UUID, timestamp, counter)
 
+> **These KV numbers predate format v2 and have not been re-measured against
+> it.** v2 changed the key encoding and the on-disk layout, so the put/get
+> figures below should be treated as indicative until re-run. The Direct API's
+> code path is believed unchanged, but "believed" is not "measured". Re-run
+> with `clojure -M:bench` on an otherwise idle machine — criterium's numbers
+> move substantially under background load.
+
 | Operation   | Native | Direct | Konserve | Datalevin |
 |-------------|--------|--------|----------|-----------|
 | Single Put  | 557K   | 448K   | 232K     | 347K      |
@@ -458,11 +580,50 @@ Benchmarks comparing konserve-lmdb against datalevin's raw KV API.
 - Konserve API adds ~1-2µs overhead per operation for metadata tracking
 - Batch operations are 3-10x faster than sequential puts
 
+### Projection
+
+A different axis: not operations per second, but **the cost of reading one
+field out of many values**. See
+[Projection](#projection-reading-one-field-without-decoding-the-blob) for the
+model; these are the numbers.
+
+**Scan-and-extract**, 300 values, the probed field sitting *after* a
+`pad`-element array, against PostgreSQL 14 JSONB with the same documents. The
+Postgres column is its own `EXPLAIN ANALYZE` execution time, excluding the JDBC
+round trip:
+
+| pad | blob | no index | `:index 16` | Postgres | vs Postgres |
+|-----|------|----------|-------------|----------|-------------|
+| 400  | 10 KB | 10.15 ms | 3.61 ms | 24.34 ms | 6.7x |
+| 3000 | 76 KB | 55.99 ms | **1.48 ms** | 73.07 ms | **49.5x** |
+
+The indexed column barely moves as the document grows; the other two grow with
+it. That is the whole claim.
+
+**Narrow-then-project**, 2000 crawled-page records, selecting one domain by key
+prefix and pulling a field out of each match:
+
+| matched | no index | `:index 16` | Postgres | vs Postgres |
+|---------|----------|-------------|----------|-------------|
+| 2000 | 43.00 ms | 27.84 ms | 63.57 ms | 2.3x |
+| 1000 | 18.06 ms | 10.05 ms | 62.98 ms | 6.3x |
+|  500 |  8.02 ms |  2.19 ms | 13.17 ms | 6.0x |
+
+Both were run on ZFS with the CPU pinned to one power profile, which the
+harnesses print — a governor change between two arms moves these numbers more
+than most of the effects being measured.
+
 Run benchmarks yourself:
 
 ```bash
-clojure -M:bench
+clojure -M:bench              # KV throughput, against datalevin
+clojure -M:bench-jsonb        # projection against PostgreSQL JSONB, swept by size
+clojure -M:bench-composite    # narrow-then-project against PostgreSQL JSONB
 ```
+
+The two JSONB benchmarks need a reachable PostgreSQL; see the namespace
+docstrings for the connection settings and for what each one is and is not
+evidence of.
 
 ## API Reference
 
