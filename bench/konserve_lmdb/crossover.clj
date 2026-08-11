@@ -134,8 +134,8 @@
                      (if-let [m (re-find #"Execution Time: ([0-9.]+) ms" txt)]
                        (* 1000.0 (/ (Double/parseDouble (second m)) (double rows)))
                        Double/NaN)))]
-    (dotimes [_ 2] (run))
-    (nth (sort (repeatedly 5 run)) 2)))
+    (dotimes [_ 1] (run))
+    (nth (sort (repeatedly 3 run)) 1)))
 
 ;;; ------------------------------------------------------------------- sweep
 
@@ -149,7 +149,11 @@
     (println (format "%8s %9s %9s %11s %11s %11s %9s %10s"
                      "items k" "blob B" "pg size" "plain us" "indexed us" "pg srv us"
                      "idx gain" "idx B/row"))
-    (doseq [k [0 8 32 128 512 2048 8192]]
+    (println "  items k = distinct strings before the probed field, one CBOR item each")
+    ;; RESOLUTION WHERE THE ANSWER IS. The model predicts the crossing in the
+    ;; low hundreds of items, so the grid is dense there and coarse outside it
+    ;; -- a log sweep would put three points across the whole interesting band.
+    (doseq [k [0 32 96 160 224 288 384 512 1024 2048 8192]]
       (let [vs (mapv #(record % k) (range rows))
             plain {:stringref false}
             bp (mapv #(boring/encode % plain) vs)
@@ -157,7 +161,14 @@
             pg-size (build-pg! ds rows k)]
         (assert (= rows (scan-boring bp plain rows)) "plain arm")
         (assert (= rows (scan-boring bi plain rows)) "indexed arm")
-        (let [reps (max 3 (quot 4000 (inc k)))
+        ;; A FIXED WORK BUDGET, not a fixed rep count. The unindexed arm walks
+        ;; `k` items per row, so `reps` had to fall with `k` or the sweep never
+        ;; finishes -- the first version used `4000/(k+1)`, which at k=0 is
+        ;; 4000 reps x 200 rows x 5 runs x 2 arms and ran for hours without
+        ;; emitting a line. This holds reps x rows x k roughly constant, with a
+        ;; ceiling so the cheap end still gets a warm JIT rather than 10 000
+        ;; pointless reps.
+        (let [reps (max 3 (min 200 (quot 20000000 (* rows (max 1 k)))))
               p (us-per-row reps rows #(scan-boring bp plain rows))
               i (us-per-row reps rows #(scan-boring bi plain rows))]
           (println (format "%8d %9d %9d %11.3f %11.3f %11.3f %8.2fx %10.0f"

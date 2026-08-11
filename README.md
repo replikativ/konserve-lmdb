@@ -264,6 +264,28 @@ The cost of reaching a field is proportional to the number of CBOR items
 byte length — so stepping over a value means walking its subtree. An index
 replaces that walk with a jump.
 
+Measured directly, sweeping *only* the number of items before the probed field
+and holding everything else still (`clojure -M:bench-crossover`):
+
+| items before the field | no index | `:index 16` | PostgreSQL |
+|---|---|---|---|
+| 32 | 0.80 µs | 0.73 µs | 1.00 µs |
+| 160 | 1.68 | 1.80 | 1.41 |
+| 288 | 2.38 | 1.69 | 4.75 |
+| 512 | 4.02 | 1.75 | 7.33 |
+| 2048 | 15.36 | 1.94 | 29.77 |
+| 8192 | **56.84** | **2.79** | 108.96 |
+
+Three numbers come out of that, and they are the ones to design against:
+
+- **A walk costs ~7 ns per CBOR item.** That is the slope of the unindexed
+  column, and it is what you pay for everything sitting in front of your field.
+- **An indexed read is flat**: 1.7–2.8 µs from 160 items to 8192, while the walk
+  goes 1.7 → 56.8. The index decouples the cost from the document.
+- **The crossover is a few hundred items.** Below ~200 the two are within noise
+  of each other; the index pulls away durably from ~300. Under that, the frame
+  open costs more than the walk it saves.
+
 So the rule is about **field position and document size**, not about document
 count:
 
@@ -273,6 +295,18 @@ count:
 - **Small documents** gain little; the index frame has to be opened.
 - **Touching every field** is faster with `konserve/get` and a plain decode.
   Projection pays per lookup what a decode pays once.
+
+#### Where we lose
+
+Around 150–200 items the sweep shows Postgres ahead — 1.41 µs against our 1.68
+unindexed and 1.80 indexed. That band is real and it is not an artefact: the
+document is still small enough to sit **inline** in the row, so Postgres has no
+detoast to pay, while it is already big enough to cost us a walk. Its cost steps
+up sharply just above it, exactly where `pg_column_size` stops tracking the raw
+size and the datum goes out of line.
+
+If your documents are ~1–2 KB and you read one field from each, Postgres JSONB
+is a reasonable choice and this store has no structural advantage to offer.
 
 Measured, 300 rows, a record whose probed field sits *after* a `pad`-element
 array, ZFS, `power-saver` pinned:
