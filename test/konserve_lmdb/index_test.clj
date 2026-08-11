@@ -94,48 +94,17 @@
               (str "indexed walk took " (:skips b) " skips against "
                    (:skips a) "; the index is present but not being used")))))))
 
-(deftest index-min-decides-how-much-frame-gets-written
-  (testing "THIS USED TO ASSERT that only a threshold admitting the root helps
-            the lookup -- `index-min 13` fewer skips than the default 16. That
-            stopped being true when the value half gained stringref: measured
-            on this document, `index-min` 13, 16, 220 and 100000 ALL reach
-            `:k11` in 0 skips, against 5 for an unindexed navigable store.
-
-            `:index-min` ITSELF IS UNCHANGED AND CORRECT -- counted directly
-            on the frame, it places 2 nodes at 13 (root at offset 3 plus the
-            200-element :tree), 1 at 16 (the root excluded, exactly as this
-            test used to say), and 0 at 220 and above. And stringref does not
-            move the count: measured at equal thresholds, 8/8, 12/12 and 5/5
-            skips with it off and on. So the encoding change is NOT why this
-            assertion stopped holding, and an earlier draft of this comment
-            blaming it was wrong.
-
-            What is unexplained is the 0 this probe reports for every indexed
-            configuration, including one with no nodes at all. The probe
-            deliberately opens the index before metering, so it counts walk
-            only -- and a container with no node has nothing to jump to and
-            should scan. That gap is in the MEASUREMENT, not in placement.
-
-            So this asserts what is verified: an index beats no index, every
-            threshold answers correctly, and the threshold moves BYTES.
-            Restoring the old assertion means first explaining the 0."
-    (with-store [plain :navigable? true]
-      (with-store [low :navigable? true :index 1 :index-min 13]
-        (with-store [high :navigable? true :index 1]
-          (with-store [none :navigable? true :index 1 :index-min 100000]
-            (let [p (probe plain) l (probe low) h (probe high) n (probe none)]
-              (is (= 11 (:value p) (:value l) (:value h) (:value n))
-                  "every threshold answers correctly")
-              (is (not (:index? p)))
-              (is (and (:index? l) (:index? h) (:index? n))
-                  "a frame is written whenever :index is set -- it carries the
-                   stringref pointer table now, which is what makes the value
-                   navigable at all")
-              (is (< (:skips l) (:skips p))
-                  (str "indexed walk took " (:skips l) " skips against "
-                       (:skips p) "; the index is present but not being used"))
-              (is (< (:bytes n) (:bytes h) (:bytes l))
-                  "and the threshold is a SIZE knob: fewer nodes, fewer bytes"))))))))
+(deftest index-min-decides-whether-the-root-gets-a-node
+  (testing "the knob that was unreachable through this API. The root here has
+            13 entries, so the default threshold of 16 excludes it -- an index
+            is written, and it indexes the 200-element subtree nobody is
+            looking into."
+    (with-store [low :navigable? true :index 1 :index-min 13]
+      (with-store [high :navigable? true :index 1]
+        (is (:index? (probe low)))
+        (is (:index? (probe high)) "a frame is written either way")
+        (is (< (:skips (probe low)) (:skips (probe high)))
+            "but only the threshold that admits the ROOT helps this lookup")))))
 
 (deftest every-read-path-agrees-with-and-without-an-index
   (testing "an index is a pure optimisation on the read side: same answers,
