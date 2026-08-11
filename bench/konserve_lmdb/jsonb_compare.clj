@@ -95,6 +95,21 @@
 
 ;;; ------------------------------------------------------------------- data
 
+(defn- power-profile
+  "The active power profile and energy-performance preference.
+
+   PRINTED FOR THE SAME REASON AS THE FILESYSTEM. A governor change between
+   two arms is invisible in the numbers and fatal to them: the same
+   `--index 0` configuration measured 41.55 ms under one profile and 23.19
+   under another in this harness, which is larger than most effects being
+   measured. Comparing arms taken under different profiles is not a
+   comparison."
+  []
+  (str (try (str/trim (:out (shell/sh "powerprofilesctl" "get"))) (catch Throwable _ "?"))
+       "/"
+       (try (str/trim (slurp "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
+            (catch Throwable _ "?"))))
+
 (def ^:private cities ["Berlin" "Hamburg" "Munich" "Cologne" "Leipzig"])
 
 (defn- record
@@ -207,6 +222,7 @@
     (.mkdirs (File. dir))
     (println "rows per size:" rows)
     (println "lmdb dir:" dir "  filesystem:" (filesystem-of dir))
+    (println "power profile:" (power-profile))
     (println "postgres:" (:version (first (jdbc/execute! ds ["select version() as version"]))))
     (println)
     ;; Straddles the ~2 KB TOAST threshold on purpose: the hypothesis predicts

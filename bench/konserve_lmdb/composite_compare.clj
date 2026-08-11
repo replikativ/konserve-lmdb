@@ -77,6 +77,21 @@
 
 ;;; -------------------------------------------------------------------- data
 
+(defn- power-profile
+  "The active power profile and energy-performance preference.
+
+   PRINTED FOR THE SAME REASON AS THE FILESYSTEM. A governor change between
+   two arms is invisible in the numbers and fatal to them: the same
+   `--index 0` configuration measured 41.55 ms under one profile and 23.19
+   under another in this harness, which is larger than most effects being
+   measured. Comparing arms taken under different profiles is not a
+   comparison."
+  []
+  (str (try (str/trim (:out (shell/sh "powerprofilesctl" "get"))) (catch Throwable _ "?"))
+       "/"
+       (try (str/trim (slurp "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
+            (catch Throwable _ "?"))))
+
 (defn- dom-node
   "A DOM-ish subtree: deep recursive nesting, small heterogeneous containers."
   [depth breadth i]
@@ -115,9 +130,11 @@
 (def ^:private domains ["linkedin.com" "github.com" "wikipedia.org" "nytimes.com"])
 (defn- domain-of [i buckets] (nth domains (mod (long i) (long buckets))))
 
-(defn- build-lmdb! [dir rows buckets pad]
+(defn- build-lmdb! [dir rows buckets pad idx]
   (let [path (str dir "/klmdb-c-" (System/nanoTime))
-        store (s/connect-store path :navigable? true)]
+        store (if (pos? (long idx))
+                (s/connect-store path :navigable? true :index idx)
+                (s/connect-store path :navigable? true))]
     (doseq [i (range rows)]
       ;; THE IMPORTANT FIELD IS IN THE KEY, so narrowing is a prefix scan over
       ;; the primary keyspace rather than a lookup into a second structure.
@@ -180,9 +197,11 @@
         pad (long (get opts '--pad 400))
         dir (str (get opts '--dir (str (System/getProperty "user.home") "/klmdb-bench")))
         explain? (boolean (get opts '--explain false))
+        idx (long (get opts '--index 0))
         ds (jdbc/get-datasource db)]
     (.mkdirs (File. dir))
-    (println "rows:" rows " pad:" pad " dir:" dir " fs:" (fs-of dir))
+    (println "rows:" rows " pad:" pad " index:" idx " dir:" dir " fs:" (fs-of dir))
+    (println "power profile:" (power-profile))
     (println "postgres:" (:version (first (jdbc/execute! ds ["select version() as version"]))))
     (println)
     (println (format "%9s %8s %9s %11s %11s %11s %8s %11s"
@@ -190,7 +209,7 @@
                      "ratio*" "lmdb MB"))
     (println "  ratio* uses Postgres SERVER time; wall clock includes the JDBC round trip")
     (doseq [buckets [1 2 4]]
-      (let [[store path blob] (build-lmdb! dir rows buckets pad)]
+      (let [[store path blob] (build-lmdb! dir rows buckets pad idx)]
         (try
           (build-pg! ds rows buckets pad)
           (let [bucket "linkedin.com"

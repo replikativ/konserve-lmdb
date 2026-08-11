@@ -312,21 +312,22 @@
    :trust-index :trusted})
 
 (def ^:private default-index-min
-  "Containers smaller than this get no index node.
+  "DEPRECATED AS A PIN -- kept only to record why it was wrong, and no longer
+  passed unless the caller sets `:index-min` explicitly.
 
-  boring's own default is 16, and that is right for its general case: a node
-  costs about 25 ns to open and a lookup visits only the containers on ONE
-  path, so a low bar buys nodes nobody visits -- measured there, 4097 nodes
-  cost 105 us against 3 us for one.
+  It pinned 16, which OVERRODE boring's default and, on the shapes this store
+  holds, admitted no container at all. The evidence against it was already in
+  this docstring: \"a threshold that admitted only the root produced one node,
+  +0.18% bytes, and 17.9x\". That is the case a document store is, and 16 is
+  not that threshold -- a five- or six-key root map is under it, so the root
+  got no node either.
 
-  It is kept explicit here because the STRIDE this store uses is 1, and the two
-  knobs pull against each other. At stride 1 every entry of an indexed
-  container gets an anchor, so a low `:index-min` would put an anchor on every
-  entry of every small map in the document. Measured on a 32 KB scrape:
-  `:index-min 2` produced 639 nodes and made lookups SLOWER than no index at
-  all, while a threshold that admitted only the root produced one node, +0.18%
-  bytes, and 17.9x."
-  16)
+  The `:index-min 2 produced 639 nodes and was slower` measurement is still
+  true and is why boring's default is 4 rather than 2: the floor is a CAPTURE
+  gate, and everything reaching `keep-node?` captures anchors before being
+  refused. boring decides this now; this store should not have a second
+  opinion about it."
+  nil)
 
 (defn- encode-boring
   "boring bytes for `value`.
@@ -564,9 +565,12 @@
       ;; The metadata half is deliberately NOT indexed: it is three keys, and
       ;; `store-decode-meta` reads it as one whole item at a fixed offset
       ;; rather than navigating into it.
-      (let [opts (assoc (boring-opts store)
-                        :index (:index store)
-                        :index-min (or (:index-min store) default-index-min))
+      ;; `:index-min` IS BORING'S TO DECIDE. This used to pass a pin of 16 --
+      ;; see `default-index-min` -- which excluded the small top-level map that
+      ;; every value here is, and that map's node is the one every projection
+      ;; path uses. Only an explicit caller setting is forwarded now.
+      (let [opts (cond-> (assoc (boring-opts store) :index (:index store))
+                   (:index-min store) (assoc :index-min (:index-min store)))
             ;; BASE 0: the frame describes the VALUE DOCUMENT, not the blob.
             ;;
             ;; It used to be rooted at the blob (`base = vo`) so that
