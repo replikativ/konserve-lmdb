@@ -21,7 +21,7 @@
   (:import [java.io File]
            [java.lang.foreign MemorySegment]
            [java.nio.charset StandardCharsets]
-           [org.replikativ.boring ByteSource Reader]
+           [org.replikativ.boring BufferSource ByteSource Reader]
            [org.replikativ.boring.ffm SegmentSource]))
 
 (set! *warn-on-reflection* true)
@@ -397,9 +397,17 @@
   thousand entries in that container. Below that it is overhead. See
   `boring-opts` for why it is viable here at all."
   (^bytes [store value] (encode-boring store value false))
-  (^bytes [store value _meta?]
+  (^bytes [store value meta?]
    (let [opts (boring-opts store)]
-     (if (:navigable? store)
+     ;; STRINGREF SURVIVES NAVIGABILITY WHEN THERE IS AN INDEX, because the
+     ;; value half is then read through a VIEW that begins at its own first
+     ;; byte -- see `value-source` and `store-encode-entry`. Without an index
+     ;; there is no frame to carry the pointer table, so a reference could not
+     ;; be resolved from an offset and stringref must stay off.
+     ;;
+     ;; The METADATA half is never stringref'd: three keys, nothing to win, and
+     ;; it is read whole at a fixed offset rather than navigated.
+     (if (and (:navigable? store) (or meta? (not (:index store))))
        (boring/encode value (assoc opts :stringref false))
        (boring/encode value opts)))))
 
@@ -477,6 +485,40 @@
                   {:type :konserve-lmdb/unnavigable-value :key key}
                   cause)))
 
+(defn- value-source
+  "A `ByteSource` view over the VALUE DOCUMENT of a split blob -- from the value
+   item's first byte to the end, frame included.
+
+   THE WHOLE POINT IS BYTE 0. `boring.nav` decides whether a buffer opens a
+   stringref namespace by reading its first byte, and in a split blob that byte
+   belongs to the METADATA half. Handing nav the blob and an offset therefore
+   hides the value's envelope: the pointer table is never installed and
+   reference-encoded KEYS resolve to nothing, so `lookup-map` answers ABSENT for
+   keys that are present. Starting the view AT the value makes the sub-document
+   a document, and every existing mechanism works with no change to boring.
+
+   A DELEGATING VIEW, not a copy: `at`/`i16`/`i32`/`i64` add the offset and read
+   straight through to the mapping. Measured at ~118 B per row against 2 120 B
+   for building a fresh `nav/source`, which is why this is handed to
+   `nav/re-point!` rather than used to make a source per row.
+
+   `heapArray` MUST be nil. Its contract says the array may only be returned
+   when it IS the source in its entirety -- the Reader assumes offset 0, so a
+   partial view would alias the wrong bytes."
+  ^ByteSource [blob ^long off]
+  (let [^ByteSource base (if (bytes? blob)
+                           (BufferSource. (java.nio.ByteBuffer/wrap ^bytes blob))
+                           blob)
+        n (- (.size base) off)]
+    (reify ByteSource
+      (size [_] n)
+      (at [_ p] (.at base (+ p off)))
+      (i16 [_ p] (.i16 base (+ p off)))
+      (i32 [_ p] (.i32 base (+ p off)))
+      (i64 [_ p] (.i64 base (+ p off)))
+      (copyTo [_ p dst o len] (.copyTo base (+ p off) dst o len))
+      (heapArray [_] nil))))
+
 (defn- split-blob
   "`<0x1C><meta-len:u32><meta item><value item>` from two already-encoded items."
   ^bytes [^bytes mb ^bytes vb]
@@ -523,17 +565,34 @@
       ;; `store-decode-meta` reads it as one whole item at a fixed offset
       ;; rather than navigating into it.
       (let [opts (assoc (boring-opts store)
-                        :stringref false
                         :index (:index store)
                         :index-min (or (:index-min store) default-index-min))
-            vo (+ split-header-size (alength mb))
-            idx (boring/build-index vb opts vo)]
+            ;; BASE 0: the frame describes the VALUE DOCUMENT, not the blob.
+            ;;
+            ;; It used to be rooted at the blob (`base = vo`) so that
+            ;; `nav/source` over the whole blob could find it. That forced the
+            ;; value half to give up stringref: `boring.nav` decides whether a
+            ;; buffer opens a stringref namespace by reading BYTE 0, which in a
+            ;; split blob belongs to the METADATA half -- so an envelope on the
+            ;; value half went unseen, the pointer table was never installed,
+            ;; and reference-encoded KEYS resolved to nothing. `lookup-map`
+            ;; reported present keys as absent.
+            ;;
+            ;; Reading through a view that starts at the value makes byte 0 the
+            ;; value's own first byte, and every existing mechanism then works
+            ;; unchanged. The frame has to be in the same coordinates as the
+            ;; view, which is base 0.
+            idx (boring/build-index vb opts 0)]
         (if (nil? idx)
           blob
           (let [bos (java.io.ByteArrayOutputStream.)]
             (.write bos blob)
             ;; `data-len` is where the frame BEGINS, which is the blob's end.
-            (boring/seal-index! (boring/writer) bos idx (alength ^bytes blob) opts)
+            ;; `data-len` is where the frame begins IN THE VIEW -- the end of
+            ;; the value half, not of the blob. The bytes land in the same
+            ;; place either way, since the value is last; only the trailing
+            ;; back-pointer changes what it is relative to.
+            (boring/seal-index! (boring/writer) bos idx (alength ^bytes vb) opts)
             (.toByteArray bos)))))))
 (defn ^:no-doc encode-entry
   "`store-encode-entry`, for a caller with no connected store.
@@ -1679,11 +1738,27 @@
                  (let [reuse (volatile! nil)]
                    (fn [kb src]
                      (let [split? (split? src)
-                           root (if split? (value-offset src) 0)
+                           ;; THE VIEW, not the blob and an offset. Starting at
+                           ;; the value's first byte is what lets `boring.nav`
+                           ;; see its stringref envelope -- see `value-source`.
+                           ;; A v2 blob has no split header, so it is its own
+                           ;; document and needs no view.
+                           ;; ONLY FOR AN INDEXED SPLIT BLOB. The view exposes
+                           ;; the value half's first byte, which is the point --
+                           ;; and also the hazard: a LEGACY stringref value
+                           ;; (written when the store was not navigable, so no
+                           ;; frame) then shows an envelope with no pointer
+                           ;; table behind it, and `nav/source` refuses a blob
+                           ;; it used to accept. At blob level that envelope was
+                           ;; invisible, since byte 0 belonged to the metadata.
+                           ;; Mixed stores are the norm here, so the view is
+                           ;; taken only where a frame is expected to back it.
+                           viewed? (and split? (:index store))
+                           vsrc (if viewed? (value-source src (value-offset src)) src)
                            c (try
                                (if-let [c @reuse]
-                                 (nav/re-point! c src)
-                                 (vreset! reuse (nav/cursor (nav/source src ctx) 0)))
+                                 (nav/re-point! c vsrc)
+                                 (vreset! reuse (nav/cursor (nav/source vsrc ctx) 0)))
                                (catch clojure.lang.ExceptionInfo e
                                  ;; A STRINGREF BLOB CANNOT SHARE THE REUSED
                                  ;; READER. Its references resolve against a
@@ -1701,8 +1776,22 @@
                                  ;; which rows are old.
                                  (if (= :boring/stringref-not-navigable
                                         (:type (ex-data e)))
-                                   (nav/cursor (nav/source src ctx) 0)
+                                   (nav/cursor (nav/source vsrc ctx) 0)
                                    (throw e))))
+                           ;; THE ROOT, and the condition is load-bearing.
+                           ;;
+                           ;; In the view, a split value starts at byte 0. Only
+                           ;; an INDEXED one may have an envelope to step past,
+                           ;; and only then is it safe to step: the frame is
+                           ;; what carries the pointer table a reference
+                           ;; resolves through. A LEGACY stringref blob -- v2,
+                           ;; or split-but-unindexed -- has no table, so nav
+                           ;; must stay ON the tag and realise, which is what
+                           ;; answers it correctly.
+                           root (cond
+                                  viewed? (nav/root-offset c)
+                                  split? (value-offset src)
+                                  :else 0)
                            off (try
                                  ;; `nav/walk-from`, not a hand-rolled reduce
                                  ;; over `get`. Same answers -- boring pins that

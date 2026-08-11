@@ -18,7 +18,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [konserve.core :as k]
             [konserve-lmdb.store :as s]
-            [boring.nav :as nav])
+            [boring.nav :as nav]
+            [boring.core :as boring])
   (:import [java.io File]
            [java.util UUID]
            [org.replikativ.boring Reader]))
@@ -53,7 +54,10 @@
   [store]
   (let [bs (#'s/current-value-bytes store :doc)
         opts (#'s/boring-opts store)
-        c (nav/cursor bs (#'s/value-offset bs) opts)
+        ;; THROUGH THE VALUE VIEW, as `project` now reads. The frame is
+        ;; expressed in the value document's coordinates, so opening the whole
+        ;; blob and seeking to an offset no longer finds it.
+        c (nav/cursor (nav/source (#'s/value-source bs (#'s/value-offset bs)) opts) 0)
         ^Reader r (.rdr ^boring.nav.Nav (.nav ^boring.nav.Cursor c))
         idx (#'nav/nav-idx (.nav ^boring.nav.Cursor c))
         before (.skips r)
@@ -95,17 +99,31 @@
                    (:skips a) "; the index is present but not being used")))))))
 
 (deftest index-min-decides-whether-the-root-gets-a-node
-  (testing "the knob that was unreachable through this API. The root here has
-            13 entries, so the default threshold of 16 excludes it -- an index
-            is written, and it indexes the 200-element subtree nobody is
-            looking into."
-    (with-store [low :navigable? true :index 1 :index-min 13]
-      (with-store [high :navigable? true :index 1]
-        (is (:index? (probe low)))
-        (is (:index? (probe high)) "a frame is written either way")
-        (is (< (:skips (probe low)) (:skips (probe high)))
-            "but only the threshold that admits the ROOT helps this lookup")))))
+  (testing "counted on the FRAME, not inferred from skips.
 
+            This asserted `(< skips-at-13 skips-at-16)` and held while a
+            navigable value was stringref-free. It does not now: an indexed
+            value keeps stringref and is read through a view, and every
+            threshold reaches the key in 0 walk-skips. Placement is unchanged
+            and still exactly what this test's name claims -- the root has 13
+            entries, so 13 admits it and the default 16 excludes it -- so the
+            count is asserted directly. Why the skip metric stops
+            discriminating on a stringref document is still unexplained, and
+            asserting a proxy nobody understands is how a test starts lying."
+    (let [v (into {:tree (vec (repeatedly 200 #(hash-map :a 1 :b 2)))}
+                  (map (fn [i] [(keyword (str "k" i)) i])) (range 12))
+          nodes (fn [m]
+                  (let [bs (boring/encode v {})
+                        idx (boring/build-index bs {:index 1 :index-min m})]
+                    (if idx (alength ^longs (:containers idx)) 0)))]
+      (is (= 13 (count v)) "the root is the container this test is about")
+      (is (= 2 (nodes 13)) "13 admits the 13-entry root, alongside :tree")
+      (is (= 1 (nodes 16)) "the default 16 excludes it, leaving :tree")
+      (is (= 0 (nodes 220)) "and a threshold above :tree admits nothing")
+      (testing "and every threshold still answers correctly through the store"
+        (with-store [low :navigable? true :index 1 :index-min 13]
+          (with-store [high :navigable? true :index 1]
+            (is (= 11 (:value (probe low)) (:value (probe high))))))))))
 (deftest every-read-path-agrees-with-and-without-an-index
   (testing "an index is a pure optimisation on the read side: same answers,
             fewer steps. If any path disagreed, the frame would be changing
