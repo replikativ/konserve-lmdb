@@ -333,16 +333,32 @@
 
   Three encodings, and the choice is a real one:
 
-  | option                  | wire        | navigable | size |
-  |-------------------------|-------------|-----------|------|
-  | (default)               | stringref   | NO        | 1.00 |
-  | `:navigable? true`      | plain       | yes       | ~1.17 |
-  | `:navigable?` + `:index`| plain+frame | yes, jumps| ~1.18 |
+  | option                  | wire            | navigable  | size |
+  |-------------------------|-----------------|------------|------|
+  | (default)               | stringref       | NO         | 1.00 |
+  | `:navigable? true`      | plain           | yes        | ~1.17 |
+  | `:navigable?` + `:index`| stringref+frame | yes, jumps | ~1.00 |
 
-  NAVIGABILITY IS THE EXPENSIVE BIT, NOT THE INDEX. A stringref document cannot
-  be navigated at all -- a cursor holds an offset and cannot resolve a
-  reference defined earlier in the stream -- so projection requires stringref
-  off whether or not an index is added. The index frame on top adds only +0.9%
+  THE THIRD ROW USED TO COST WHAT THE SECOND DOES, and that is the change worth
+  knowing about. It read `plain+frame ~1.18`, because navigability meant giving
+  up stringref: a cursor holds an offset and could not resolve a reference
+  defined earlier in the stream. boring closed that in 0.1.11 -- the index
+  frame carries a POINTER TABLE from each referenced index to the offset of its
+  defining literal, so a reference resolves by jumping. An indexed value keeps
+  stringref and is navigable, and the frame is all it costs.
+
+  Verified against a rooted frame specifically, which is what this store
+  writes: the index is built over the value half but expressed in the BLOB's
+  coordinates, and repeated strings still resolve correctly at every prefix
+  size tried (0, 20, 77, 200, 4096).
+
+  The metadata half stays stringref-free. It is three keys, so there is nothing
+  to win, and its bytes sit at blob offset 0 where `boring.nav`'s root check
+  looks -- leaving that byte alone keeps the question of what a stringref
+  envelope means there from arising at all.
+
+  NAVIGABILITY IS THE EXPENSIVE BIT ONLY WITHOUT AN INDEX. The index frame on
+  top adds only +0.9%
   more, and at 1.4 MB it is +0.1%. The +25% previously attributed to
   `indexing` was almost entirely the stringref loss.
 
@@ -374,11 +390,12 @@
   within a container into a binary search, which only pays above roughly a
   thousand entries in that container. Below that it is overhead. See
   `boring-opts` for why it is viable here at all."
-  ^bytes [store value]
-  (let [opts (boring-opts store)]
-    (if (:navigable? store)
-      (boring/encode value (assoc opts :stringref false))
-      (boring/encode value opts))))
+  (^bytes [store value] (encode-boring store value false))
+  (^bytes [store value meta?]
+   (let [opts (boring-opts store)]
+     (if (and (:navigable? store) (or meta? (not (:index store))))
+       (boring/encode value (assoc opts :stringref false))
+       (boring/encode value opts)))))
 
 (defn- store-encode
   "Encode a value. Always boring; the legacy format is read-only now.
@@ -477,7 +494,7 @@
   keyword keys. The blob comes out smaller, 111 B against 124 B on a
   three-field record with standard konserve metadata."
   ^bytes [store meta value]
-  (let [mb (encode-boring store meta)
+  (let [mb (encode-boring store meta true)
         vb (encode-boring store value)
         blob (split-blob mb vb)]
     (if-not (:index store)
@@ -500,7 +517,6 @@
       ;; `store-decode-meta` reads it as one whole item at a fixed offset
       ;; rather than navigating into it.
       (let [opts (assoc (boring-opts store)
-                        :stringref false
                         :index (:index store)
                         :index-min (or (:index-min store) default-index-min))
             vo (+ split-header-size (alength mb))
@@ -1587,11 +1603,16 @@
    of the same blob: 0.8 us versus 19.7 us at 8 KB, 129 us versus 4.3 ms at
    1.4 MB -- the gap widens with size.
 
-   REQUIRES A NAVIGABLE STORE (`:navigable? true` or `:index`). Stringref, the
-   default, is deliberately unnavigable: a cursor holds an offset and cannot
-   resolve a reference defined earlier in the stream. This refuses rather than
-   silently falling back to decoding, because a silent fallback would make the
-   whole point of the call disappear into a performance mystery.
+   REQUIRES A NAVIGABLE STORE (`:navigable? true` or `:index`). This refuses
+   rather than silently falling back to decoding, because a silent fallback
+   would make the whole point of the call disappear into a performance mystery.
+
+   IT NO LONGER COSTS STRINGREF. This paragraph used to say stringref was
+   `deliberately unnavigable`, which was true when it was written: a cursor
+   holds an offset and could not resolve a reference defined earlier in the
+   stream. boring 0.1.11 closed that -- the index frame carries a pointer table
+   from each referenced index to its defining literal, so a reference resolves
+   by jumping. A store with `:index` set now keeps stringref AND projects.
 
    The cursor never escapes: `nav/value` is called inside the read transaction
    and only plain values are returned."
