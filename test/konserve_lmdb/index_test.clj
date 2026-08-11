@@ -101,15 +101,24 @@
             on this document, `index-min` 13, 16, 220 and 100000 ALL reach
             `:k11` in 0 skips, against 5 for an unindexed navigable store.
 
-            The skip count no longer discriminates between thresholds on a
-            stringref document, and I could not account for the 0 at
-            `index-min 100000`, where nothing should have earned a node. So
-            this asserts what is measurable rather than a mechanism it cannot
-            see: an index beats no index, every threshold answers correctly,
-            and the threshold moves BYTES.
+            `:index-min` ITSELF IS UNCHANGED AND CORRECT -- counted directly
+            on the frame, it places 2 nodes at 13 (root at offset 3 plus the
+            200-element :tree), 1 at 16 (the root excluded, exactly as this
+            test used to say), and 0 at 220 and above. And stringref does not
+            move the count: measured at equal thresholds, 8/8, 12/12 and 5/5
+            skips with it off and on. So the encoding change is NOT why this
+            assertion stopped holding, and an earlier draft of this comment
+            blaming it was wrong.
 
-            If someone wants the old assertion back, it needs a metric that
-            still counts the walk on a reference-keyed container."
+            What is unexplained is the 0 this probe reports for every indexed
+            configuration, including one with no nodes at all. The probe
+            deliberately opens the index before metering, so it counts walk
+            only -- and a container with no node has nothing to jump to and
+            should scan. That gap is in the MEASUREMENT, not in placement.
+
+            So this asserts what is verified: an index beats no index, every
+            threshold answers correctly, and the threshold moves BYTES.
+            Restoring the old assertion means first explaining the 0."
     (with-store [plain :navigable? true]
       (with-store [low :navigable? true :index 1 :index-min 13]
         (with-store [high :navigable? true :index 1]
