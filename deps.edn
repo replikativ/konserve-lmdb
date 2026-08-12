@@ -1,7 +1,12 @@
 {:paths ["src"]
 
  :deps {org.clojure/clojure {:mvn/version "1.12.0"}
-        org.replikativ/konserve {:mvn/version "0.9.369"}
+        ;; LOCAL WHILE `:meta-all` IS UNRELEASED. konserve's `meta-all` branch
+        ;; adds the whole-batch annotation this store reads below to skip the
+        ;; old-metadata read on immutable batches, and the disjoint-keys guard
+        ;; that makes a misbuilt per-key map raise instead of vanishing.
+        ;; Restore the :mvn/version when that lands.
+        org.replikativ/konserve {:local/root "../konserve"}
         ;; PINNED AHEAD of what konserve pulls in: 0.1.14 is the release where
         ;; `decode` accepts a ByteSource, which is what lets this store read
         ;; LMDB's mapping without copying. konserve 0.9.369 still pins 0.1.13.
