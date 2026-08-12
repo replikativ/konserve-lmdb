@@ -620,6 +620,40 @@ Re-measured against format v2, on `power-saver`:
 > through boring — or it may be the same machine-state effect amplified. It has
 > not been isolated.
 
+#### Why the Konserve API costs more, and how to get it back
+
+Every konserve write is a **read-modify-write of metadata**: `meta-up-fn` is
+handed the value's *existing* metadata, so the store must read and decode it
+before it can write. Timed per component, 1000 keys, one arm per JVM:
+
+| | µs/key | share |
+|---|---|---|
+| read old metadata | 7.0 | 19% |
+| decode old metadata | 8.3 | 22% |
+| encode metadata + value | 8.3 | 22% |
+| batched write | 8.1 | 22% |
+| konserve machinery | ~5.9 | 16% |
+
+The write itself is only 22%. The Direct API skips the first three rows
+entirely, which is the whole gap — it is not indexing (the benchmark store is
+plain) and not the codec.
+
+**An immutable batch skips the read.** A content-addressed value is written
+once, so there is no prior metadata worth merging — mark the batch and the
+read-modify-write disappears:
+
+```clojure
+(k/multi-assoc store nodes nil (assoc opts :meta-all {:immutable? true}))
+```
+
+| | µs/key |
+|---|---|
+| ordinary batch | 52.6 |
+| `:meta-all {:immutable? true}` | **27.0** (1.95x) |
+
+This is the shape datahike's node storage uses. For genuinely mutable values
+the read is required by konserve's contract and the cost is real.
+
 **Key findings**:
 - **Direct API is faster than datalevin** for all operations
 - Konserve API adds ~1-2µs overhead per operation for metadata tracking
