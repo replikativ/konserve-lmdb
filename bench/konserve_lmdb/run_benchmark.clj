@@ -198,6 +198,26 @@
       (finally
         (store/release-store s)))))
 
+(defn bench-konserve-multi-assoc-immutable
+  "The same batch marked write-once.
+
+   Every konserve write is a read-modify-write of metadata -- `meta-up-fn` is
+   handed the value's EXISTING metadata, so the store must read and decode it
+   before writing. A content-addressed value is written once, so there is no
+   prior metadata worth merging, and `:meta-all {:immutable? true}` lets the
+   store skip the read entirely. This is the shape datahike's node storage
+   uses; it is reported separately because it is a different guarantee, not a
+   tuning flag."
+  [path kvs]
+  (let [s (store/connect-store path)]
+    (try
+      (let [mean-us (bench-and-report "konserve multi-assoc (immutable)"
+                      #(k/multi-assoc s kvs nil {:sync? true
+                                                 :meta-all {:immutable? true}}))]
+        (/ (count kvs) (/ mean-us 1e6)))
+      (finally
+        (store/release-store s)))))
+
 ;;; Datalevin benchmarks
 
 (defn bench-datalevin-put [path kvs]
@@ -317,6 +337,8 @@
         (let [native-batch (bench-native-batch-put (fresh-dir (str base-path "-native")) test-data)
               direct-batch (bench-direct-multi-put (fresh-dir (str base-path "-direct")) test-data)
               konserve-batch (bench-konserve-multi-assoc (fresh-dir (str base-path "-konserve")) test-data)
+              konserve-batch-imm (bench-konserve-multi-assoc-immutable
+                                  (fresh-dir (str base-path "-konserve-imm")) test-data)
               datalevin-batch (bench-datalevin-batch (fresh-dir (str base-path "-datalevin")) test-data)]
           (println "")
 
@@ -331,6 +353,10 @@
           (print-table-row "Single Put" native-put direct-put konserve-put datalevin-put)
           (print-table-row "Single Get" native-get direct-get konserve-get datalevin-get)
           (print-table-row "Batch Put" native-batch direct-batch konserve-batch datalevin-batch)
+          ;; Immutable batches skip the metadata read-modify-write; only the
+          ;; Konserve column can differ, so the others repeat their Batch Put.
+          (print-table-row "Batch Put (imm)" native-batch direct-batch
+                           konserve-batch-imm datalevin-batch)
           (println "")
           (println "Legend:")
           (println "  Native    - Raw LMDB FFI calls (baseline)")

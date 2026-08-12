@@ -596,11 +596,12 @@ Benchmarks comparing konserve-lmdb against datalevin's raw KV API.
 
 Re-measured against format v2, on `power-saver`:
 
-| Operation   | Native | Direct | Konserve | Datalevin | Direct vs Datalevin |
-|-------------|--------|--------|----------|-----------|---------------------|
-| Single Put  | 198K   | 163K   | 58.0K    | 120K      | 1.36x |
-| Single Get  | 514K   | 444K   | 316K     | 320K      | 1.39x |
-| Batch Put   | 1.19M  | 861K   | 88.5K    | 348K      | 2.48x |
+| Operation        | Native | Direct | Konserve | Datalevin | Direct vs Datalevin |
+|------------------|--------|--------|----------|-----------|---------------------|
+| Single Put       | 195K   | 168K   | 60.9K    | 122K      | 1.38x |
+| Single Get       | 506K   | 450K   | 314K     | 293K      | 1.54x |
+| Batch Put        | 1.22M  | 851K   | 91.8K    | 344K      | 2.47x |
+| Batch Put (imm)  | 1.22M  | 851K   | **163K** | 344K      | 2.47x |
 
 *Operations per second, measured with criterium*
 
@@ -646,10 +647,15 @@ read-modify-write disappears:
 (k/multi-assoc store nodes nil (assoc opts :meta-all {:immutable? true}))
 ```
 
-| | µs/key |
-|---|---|
-| ordinary batch | 52.6 |
-| `:meta-all {:immutable? true}` | **27.0** (1.95x) |
+| | µs/key | batch put |
+|---|---|---|
+| ordinary batch | 52.6 | 91.8K ops/s |
+| `:meta-all {:immutable? true}` | **27.0** (1.95x) | **163K ops/s** (1.78x) |
+
+End to end that takes the Konserve API from 11% of the Direct API's batch
+throughput to 19%. It stays below datalevin's raw KV batch (344K), and it
+should: datalevin's number carries no metadata at all, which is the comparison
+the Direct API answers (2.47x).
 
 This is the shape datahike's node storage uses. For genuinely mutable values
 the read is required by konserve's contract and the cost is real.
