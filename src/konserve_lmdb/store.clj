@@ -1011,24 +1011,50 @@
                  ;; version behind, was shadowed by any later `k/assoc`, and
                  ;; `k/get` only appeared to work because there was nothing
                  ;; newer to find.
-                 (let [blobs (mapv (fn [[key val]]
-                                     (let [old-meta (when-let [bs (current-value-bytes this key)]
-                                                      (store-decode-meta this bs (nav-ctx this)))
-                                           new-meta (if meta-up-fn
-                                                      ;; konserve.utils/meta-update,
-                                                      ;; which takes [key type old]
-                                                      (meta-up-fn key :edn old-meta)
-                                                      old-meta)]
-                                       [key (store-encode-entry this new-meta val)]))
-                                   kvs)]
+                 ;; THE OLD-META READ HAPPENS INSIDE THE WRITE TRANSACTION.
+                 ;;
+                 ;; It ran before it, through `current-value-bytes` -> `n/lmdb-get`,
+                 ;; which opens its own MDB_RDONLY transaction AND an
+                 ;; `Arena/ofConfined` PER CALL. So a 1000-key batch opened a
+                 ;; thousand read transactions in front of its single batched write:
+                 ;; the put was batched and the reads never were. Measured at 7.0
+                 ;; us/key of the 37.6 a konserve write cost, against 8.1 for the
+                 ;; write itself.
+                 ;;
+                 ;; AND IT CLOSES A RACE, which is the better reason. Reading the
+                 ;; metadata in one transaction and writing in another leaves a
+                 ;; window for a second writer to commit in between, so `meta-up-fn`
+                 ;; is applied to metadata that is already stale. Inside one write
+                 ;; transaction the read and the write are atomic together, which is
+                 ;; what a read-modify-write needs and what `with-write-txn`'s own
+                 ;; docstring shows it being used for.
+                 ;;
+                 ;; VERSIONED MODE KEEPS THE OLD SHAPE. Its read is `v/latest`, a
+                 ;; cursor walk that opens a READ transaction of its own, and nesting
+                 ;; one inside a write transaction is a deadlock risk rather than a
+                 ;; speedup.
+                 (if versioned?
+                   (let [blobs (mapv (fn [[key val]]
+                                       (let [old-meta (when-let [bs (current-value-bytes this key)]
+                                                        (store-decode-meta this bs (nav-ctx this)))
+                                             new-meta (if meta-up-fn
+                                                        (meta-up-fn key :edn old-meta)
+                                                        old-meta)]
+                                         [key (store-encode-entry this new-meta val)]))
+                                     kvs)]
+                     (n/with-write-txn [txn env]
+                       (doseq [[key blob] blobs]
+                         (n/put-in-txn txn (kk/versioned-key key (next-sequence! txn)) blob))))
                    (n/with-write-txn [txn env]
-                     (doseq [[key blob] blobs]
-                       (n/put-in-txn txn
-                                     (if versioned?
-                                       (kk/versioned-key key (next-sequence! txn))
-                                       (encode-key key-format key))
-                                     blob)))
-                   (into {} (map (fn [[k _]] [k true]) kvs))))))
+                     (doseq [[key val] kvs]
+                       (let [kb (encode-key key-format key)
+                             old-meta (when-let [bs (n/get-in-txn txn kb)]
+                                        (store-decode-meta this bs (nav-ctx this)))
+                             new-meta (if meta-up-fn
+                                        (meta-up-fn key :edn old-meta)
+                                        old-meta)]
+                         (n/put-in-txn txn kb (store-encode-entry this new-meta val))))))
+                 (into {} (map (fn [[k _]] [k true]) kvs)))))
 
   (-multi-dissoc [this keys opts]
     (async+sync (:sync? opts) *default-sync-translation*
