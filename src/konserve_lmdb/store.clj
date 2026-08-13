@@ -2372,33 +2372,38 @@
 ;; =============================================================================
 
 (defmethod store/-connect-store :lmdb
-  [{:keys [path map-size flags type-handlers] :as config} opts]
+  [{:keys [path map-size flags type-handlers registry] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
                ;; Check if store exists
                (when-not (.exists (clojure.java.io/file path))
                  (throw (ex-info (str "LMDB store does not exist at path: " path)
                                  {:path path :config config})))
-               ;; Build options for connect-store from config
+               ;; Build options for connect-store from config. `:registry` is a
+               ;; boring tag-registry -- how a caller teaches this store's boring
+               ;; codec to encode custom types (e.g. PSS nodes for a datahike or
+               ;; yggdrasil backend). `:type-handlers` is the legacy buffer path.
                (let [store-opts (cond-> {}
                                   map-size (assoc :map-size map-size)
                                   flags (assoc :flags flags)
-                                  type-handlers (assoc :type-handlers type-handlers))]
+                                  type-handlers (assoc :type-handlers type-handlers)
+                                  registry (assoc :registry registry))]
                  (apply connect-store path (flatten (seq store-opts)))))))
 
 (defmethod store/-create-store :lmdb
-  [{:keys [path map-size flags type-handlers] :as config} opts]
+  [{:keys [path map-size flags type-handlers registry] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
                ;; Check if store already exists
                (when (.exists (clojure.java.io/file path))
                  (throw (ex-info (str "LMDB store already exists at path: " path)
                                  {:path path :config config})))
-               ;; Build options and create store
+               ;; Build options and create store (see `-connect-store` on :registry).
                (let [store-opts (cond-> {}
                                   map-size (assoc :map-size map-size)
                                   flags (assoc :flags flags)
-                                  type-handlers (assoc :type-handlers type-handlers))]
+                                  type-handlers (assoc :type-handlers type-handlers)
+                                  registry (assoc :registry registry))]
                  (apply connect-store path (flatten (seq store-opts)))))))
 
 (defmethod store/-store-exists? :lmdb
