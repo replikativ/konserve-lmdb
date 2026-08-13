@@ -57,10 +57,11 @@
             [konserve-lmdb.store :as s]
             [datahike.index.secondary :as sec]
             [datahike.index.entity-set :as es]
+            [konserve-lmdb.fork :as fork]
             [boring.core :as boring]
             [hasch.core :as hasch]
             [clojure.java.io :as io])
-  (:import [java.io Closeable File]
+  (:import [java.io Closeable]
            [datahike.datom Datom]))
 
 (set! *warn-on-reflection* true)
@@ -94,9 +95,45 @@
 (defn- branch-path ^String [base branch]
   (.getPath (io/file base (branch-name branch))))
 
-(defn- open-branch-store [base branch]
-  ;; navigable: reads project a document field zero-copy.
-  (s/connect-store (branch-path base branch) :navigable? true))
+(defn- ->backend
+  "Build a konserve-lmdb.fork ZFS backend from a `:fork` config map, or nil for
+  the portable (directory-copy) mode. Present -> branches are O(1) ZFS clones."
+  [fork-config]
+  (when fork-config (fork/zfs-backend fork-config)))
+
+(defn- store-dir ^String [base branch fork-backend]
+  (if fork-backend
+    (fork/store-path fork-backend (branch-name branch))
+    (branch-path base branch)))
+
+(defn- open-branch-store [base branch fork-backend]
+  ;; Provision the branch store, then connect navigable (reads project a field
+  ;; zero-copy). Fork mode creates+mounts a ZFS dataset first; portable mode
+  ;; lets connect-store create the directory.
+  (let [bn (branch-name branch)]
+    (when (and fork-backend (not (some #{bn} (fork/stores fork-backend))))
+      (fork/init-store! fork-backend bn))
+    (s/connect-store (store-dir base branch fork-backend) :navigable? true)))
+
+(defn- clone-or-copy!
+  "Create the `new` branch store from `from`. With a fork backend this is an
+  O(1) ZFS clone, safe on a live store; otherwise a hot, consistent LMDB copy
+  (`compact!`). `from-store` is the live store when the caller has one open
+  (avoids reopening and never disturbs it), else nil."
+  [base from new fork-backend from-store]
+  (let [fb (branch-name from) nn (branch-name new)]
+    (if fork-backend
+      (fork/fork! fork-backend fb nn)
+      (let [dst (branch-path base nn)]
+        (when (.exists (io/file dst))
+          (throw (ex-info (str "konserve-lmdb.datahike: branch store already exists: " dst)
+                          {:branch new})))
+        (.mkdirs (io/file dst))
+        (if from-store
+          (s/compact! from-store dst)
+          (let [st (s/connect-store (branch-path base fb) :navigable? true)]
+            (try (s/compact! st dst) (finally (s/release-store st)))))
+        dst))))
 
 ;; ---------------------------------------------------------------------------
 ;; Path projection
@@ -133,10 +170,9 @@
 ;; ---------------------------------------------------------------------------
 ;; The index
 
-(declare release-store-quietly copy-branch! index-doc! unindex-doc! columnar-aggregate
-         eid->hash project-hash)
+(declare index-doc! unindex-doc! columnar-aggregate eid->hash project-hash)
 
-(defrecord DocIndex [store base branch attrs index-paths]
+(defrecord DocIndex [store base branch attrs index-paths fork-backend]
   sec/ISecondaryIndex
   (-search [_ {:keys [path eq from to]} entity-filter]
     (let [range (idx-range path eq from to)]
@@ -205,17 +241,20 @@
   sec/IVersionedSecondaryIndex
   (-sec-flush [_ _store branch']
     {:type index-type :path base :branch (branch-name branch')
-     :attrs attrs :index-paths index-paths})
+     :attrs attrs :index-paths index-paths :fork fork-backend})
 
   (-sec-restore [_ _store key-map]
-    (->DocIndex (open-branch-store (:path key-map) (:branch key-map))
-                (:path key-map) (:branch key-map)
-                (or (:attrs key-map) attrs) (or (:index-paths key-map) index-paths)))
+    (let [fb (or fork-backend (:fork key-map))]
+      (->DocIndex (open-branch-store (:path key-map) (:branch key-map) fb)
+                  (:path key-map) (:branch key-map)
+                  (or (:attrs key-map) attrs) (or (:index-paths key-map) index-paths) fb)))
 
-  (-sec-branch [this _store from-branch new-branch]
-    (release-store-quietly this)
-    (copy-branch! base from-branch new-branch)
-    (->DocIndex (open-branch-store base new-branch) base (branch-name new-branch) attrs index-paths))
+  ;; Branch WITHOUT disturbing this (from-branch) store: an O(1) ZFS clone, or a
+  ;; hot LMDB copy of the live env. datahike keeps using `this` after branch!.
+  (-sec-branch [_ _store from-branch new-branch]
+    (clone-or-copy! base from-branch new-branch fork-backend store)
+    (->DocIndex (open-branch-store base new-branch fork-backend)
+                base (branch-name new-branch) attrs index-paths fork-backend))
 
   (-sec-mark [_] #{})                    ; external storage
 
@@ -248,37 +287,24 @@
             (k/dissoc store [:rc h] {:sync? true}))
         (k/assoc store [:rc h] rc {:sync? true})))))
 
-(defn- release-store-quietly [^DocIndex idx]
-  (try (s/release-store (:store idx)) (catch Exception _)))
-
-(defn- copy-branch!
-  "Portable physical fork: copy the from-branch store directory to the new one."
-  [base from new]
-  (let [src (io/file (branch-path base from))
-        dst (io/file (branch-path base new))]
-    (when (.exists dst)
-      (throw (ex-info (str "konserve-lmdb.datahike: branch store already exists: " dst) {:branch new})))
-    (.mkdirs dst)
-    (doseq [^File f (.listFiles src)]
-      (io/copy f (io/file dst (.getName f))))))
-
 ;; ---------------------------------------------------------------------------
 ;; Registration
 
 (defn- ->skeleton [config _db]
   (let [attrs (set (:attrs config))
-        base  (or (:path config)
-                  (throw (ex-info "konserve-lmdb.datahike: :db.secondary/config must supply :path"
+        base  (or (:path config) (get-in config [:fork :mount-base])
+                  (throw (ex-info "konserve-lmdb.datahike: :db.secondary/config must supply :path (or :fork)"
                                   {:config config})))
-        branch (branch-name (or (:branch config) :db))]
-    (->DocIndex (open-branch-store base branch) base branch attrs
-                (vec (:index-paths config)))))
+        branch (branch-name (or (:branch config) :db))
+        fb     (->backend (:fork config))]
+    (->DocIndex (open-branch-store base branch fb) base branch attrs
+                (vec (:index-paths config)) fb)))
 
 (sec/register-index-type! index-type ->skeleton)
 
 (defmethod sec/branch-from-key-map index-type
   [key-map _store from-branch new-branch]
-  (copy-branch! (:path key-map) from-branch new-branch)
+  (clone-or-copy! (:path key-map) from-branch new-branch (:fork key-map) nil)
   (assoc key-map :branch (branch-name new-branch)))
 
 ;; ---------------------------------------------------------------------------
@@ -382,6 +408,24 @@
             (merge (zipmap group gk)
                    (into {} (map-indexed (fn [i [op _c]] [op (agg-final op (nth accs i))]) agg))))
           grouped)))
+
+(defn query-aggregate
+  "Group-by / aggregate over documents, optionally filtered — the public
+  aggregate entry point.
+
+     (query-aggregate idx {:where {:path [:address :city] :eq \"Berlin\"}
+                           :group [:dept]
+                           :agg   [[:count :dept] [:avg :salary]]})
+
+  `:where` (a `-search` spec: `:path` with `:eq`, or `:from`/`:to`) narrows to
+  matching documents via the ordered path index; without it the aggregate runs
+  over the WHOLE collection in one zero-copy `project-reduce` pass. `:group`/
+  `:agg` columns are document paths (a bare keyword means a top-level field);
+  ops are :count :sum :min :max :avg. Returns a seq of result maps."
+  [^DocIndex idx {:keys [where group agg]}]
+  (let [eids (when where
+               (mapv long (es/entity-bitset-seq (sec/-search idx where nil))))]
+    (columnar-aggregate idx {:group group :agg agg} eids)))
 
 ;; ---------------------------------------------------------------------------
 ;; Datalog entry points (external-engine)

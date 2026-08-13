@@ -8,6 +8,9 @@
             [datahike.datom :as dd]
             [konserve-lmdb.datahike :as kd]
             [konserve-lmdb.store :as s]
+            [konserve-lmdb.fork :as fork]
+            [clojure.java.shell :as shell]
+            [clojure.java.io :as cio]
             [boring.core :as boring])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -171,7 +174,11 @@
             (is (= 2 (get-in by-city ["Berlin" :count])))
             (is (= 40.0 (get-in by-city ["Berlin" :avg])))
             (is (= 1 (get-in by-city ["Oslo" :count])))
-            (is (= 40.0 (get-in by-city ["Oslo" :avg])))))))))
+            (is (= 40.0 (get-in by-city ["Oslo" :avg])))))
+        (testing "query-aggregate with a :where filter over the path index"
+          (let [rows (kd/query-aggregate idx {:where {:path [:city] :eq "Berlin"}
+                                              :group [:city] :agg [[:count :city] [:sum :age]]})]
+            (is (= [{:city "Berlin" :count 2 :sum 80.0}] rows))))))))
 
 ;; ---- durability + branching, at the index level ----
 
@@ -188,6 +195,43 @@
             restored (sec/-sec-restore skeleton nil km)]
         (is (= #{1} (set (es/entity-bitset-seq (sec/-search restored {:path [:city] :eq "Berlin"} nil)))))
         (.close ^java.io.Closeable restored)))))
+
+;; ---- ZFS O(1) branch fast-path (environment-gated: SKIPs without the sandbox) ----
+
+(def ^:private zfs-helper
+  (or (System/getenv "KLMDB_FORK_HELPER")
+      (.getAbsolutePath (cio/file "../konserve-lmdb/bench/klmdb-zfs-mount.sh"))))
+
+(defn- zfs-available? []
+  (and (.exists (cio/file zfs-helper))
+       (zero? (:exit (shell/sh "zfs" "list" "-H" "rpool/klmdb-lab")))
+       (let [{:keys [err]} (shell/sh "sudo" "-n" zfs-helper)]
+         (not (re-find #"(?i)password|a terminal is required" (str err))))))
+
+(deftest ^:integration zfs-fork-branch-is-o1-and-isolated
+  (if-not (zfs-available?)
+    (println "konserve-lmdb.datahike-test: ZFS sandbox/helper absent -- SKIPPING zfs-fork-branch")
+    (let [fork-cfg {:pool "rpool" :prefix "klmdb-lab" :mount-base "/klmdb-lab"
+                    :mount {:helper zfs-helper}}
+          backend  (fork/zfs-backend fork-cfg)
+          b1 (str "t" (subs (str (random-uuid)) 0 8))
+          b2 (str "t" (subs (str (random-uuid)) 0 8))]
+      (try
+        (let [idx (sec/create-index kd/index-type
+                                    {:attrs #{:doc/data} :fork fork-cfg :branch b1
+                                     :index-paths [[:city]]} nil)]
+          (sec/-transact idx {:datom (dd/datom 1 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
+          (let [branched (sec/-sec-branch idx nil b1 b2)]     ; O(1) zfs clone
+            (is (= #{1} (set (es/entity-bitset-seq (sec/-search branched {:path [:city] :eq "Berlin"} nil))))
+                "the clone sees the parent's data")
+            (sec/-transact branched {:datom (dd/datom 9 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
+            (is (= #{1 9} (set (es/entity-bitset-seq (sec/-search branched {:path [:city] :eq "Berlin"} nil)))))
+            (.close ^java.io.Closeable branched)
+            (is (= #{1} (set (es/entity-bitset-seq (sec/-search idx {:path [:city] :eq "Berlin"} nil))))
+                "the parent is isolated from the clone's later write")
+            (.close ^java.io.Closeable idx)))
+        (finally
+          (doseq [b [b2 b1]] (try (fork/destroy! backend b) (catch Exception _))))))))
 
 (deftest branch-is-isolated
   (let [base (tmp)

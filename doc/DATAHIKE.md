@@ -117,10 +117,23 @@ and with other `doc=` clauses for free:
 ;; whole-collection reduce, projecting only the named fields
 (kd/aggregate idx [[:age]] (fn [acc [a]] (+ acc (double a))) 0.0)
 
-;; group-by + aggregates, pushed into a single project-reduce pass
-(sec/-columnar-aggregate idx {:group [:city] :agg [[:count :city] [:avg :age]]})
+;; group-by + aggregates over the whole collection (one project-reduce pass)
+(kd/query-aggregate idx {:group [:city] :agg [[:count :city] [:avg :age]]})
 ;; => [{:city "Berlin" :count 2 :avg 40.0} ...]
+
+;; ...optionally filtered first, via the ordered path index
+(kd/query-aggregate idx {:where {:path [:address :city] :eq "Berlin"}
+                         :group [:dept] :agg [[:count :dept] [:sum :salary]]})
 ```
+
+Aggregating a document field is a **full zero-copy scan** of the collection — not
+an indexed lookup. There is no AVET for a field buried inside a blob, so this is
+the price (and the ability) of the document model: `project-reduce` visits every
+document but reads only the named fields. For heavy analytical aggregates over a
+few columns, a columnar engine (e.g. stratum) is the right tool; this is for
+aggregating documents you are already storing. `-columnar-aggregate` is also
+implemented, so datahike *can* route an aggregate down here once its planner
+learns about document-path columns (not wired in the current build).
 
 Because every document shares the `[:doc …]` prefix, a whole-collection
 aggregate is one contiguous zero-copy scan. A **filtered** aggregate/projection
@@ -131,10 +144,22 @@ hashes are scattered — still zero-copy per field, just not a single scan.
 
 The index implements `IVersionedSecondaryIndex`, so its store persists across
 connects and is branched with the database: a datahike `d/branch!` physically
-forks the index store (portable directory copy today; an O(1) ZFS
-`konserve-lmdb.fork` fast-path is a natural extension). `-sec-value` returns the
-full document, so a `:db.secondary/only` attribute round-trips through
-`export-db`/`import-db`.
+forks the index store. By default this is a **hot, consistent LMDB copy**
+(O(n), never disturbs the source). Add a `:fork` config to make it an **O(1) ZFS
+clone** instead — copy-on-write, blocks shared until the branches diverge:
+
+```clojure
+:db.secondary/config {:path "/klmdb-lab"
+                      :index-paths [...]
+                      :fork {:pool "rpool" :prefix "klmdb-lab"
+                             :mount-base "/klmdb-lab"
+                             :mount {:helper "/opt/klmdb/klmdb-zfs-mount.sh"}}}
+```
+
+With `:fork`, each branch's store is a ZFS dataset under the delegated sandbox and
+a branch is `zfs clone` (see [FORKING.md](FORKING.md) for the privilege modes).
+`-sec-value` returns the full document, so a `:db.secondary/only` attribute
+round-trips through `export-db`/`import-db`.
 
 ## Limitations (experimental)
 
