@@ -26,6 +26,19 @@
               :jvm-opts ["--enable-native-access=ALL-UNNAMED"
                          "-Dclojure.compiler.direct-linking=true"]}
 
+  ;; Optional datahike integration (EXPERIMENTAL): an ordered-attribute secondary
+  ;; index backed by this store's order-preserving keys. Provided dep, never
+  ;; forced on users. datahike (feature/boring-wire) pins konserve 0.9.372 -- the
+  ;; same as here, so no konserve override -- and boring 0.1.21, AHEAD of this
+  ;; repo's 0.1.17, so pin boring up to datahike's to share one classpath.
+  :datahike {:extra-paths ["test" "src-datahike" "test-datahike"]
+             :extra-deps {org.replikativ/datahike {:local/root "../datahike"}
+                          nrepl/nrepl {:mvn/version "1.3.0"}
+                          cider/cider-nrepl {:mvn/version "0.50.2"}}
+             :override-deps {org.replikativ/boring {:mvn/version "0.1.21"}}
+             :jvm-opts ["--enable-native-access=ALL-UNNAMED"
+                        "-Dclojure.compiler.direct-linking=true"]}
+
   :dev {:extra-paths ["test" "bench"]
         :extra-deps {nrepl/nrepl {:mvn/version "1.3.0"}
                      cider/cider-nrepl {:mvn/version "0.50.2"}
