@@ -1,0 +1,126 @@
+(ns konserve-lmdb.datahike-test
+  "Exercises the experimental document secondary index against datahike.
+  Run with the :datahike alias."
+  (:require [clojure.test :refer [deftest is testing]]
+            [datahike.api :as d]
+            [datahike.index.secondary :as sec]
+            [datahike.index.entity-set :as es]
+            [datahike.datom :as dd]
+            [konserve-lmdb.datahike :as kd]
+            [konserve-lmdb.store :as s]
+            [boring.core :as boring])
+  (:import [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]))
+
+(defn- tmp ^String [] (.toString (Files/createTempDirectory "klmdb-dh" (make-array FileAttribute 0))))
+
+(defn- with-conn [index-paths f]
+  (let [base (tmp)
+        cfg  {:store {:backend :memory :id (random-uuid)}
+              :schema-flexibility :write :keep-history? false}]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (try
+        (d/transact conn [{:db/ident :doc/data :db/valueType :db.type/bytes
+                           :db/cardinality :db.cardinality/one :db.secondary/only true}])
+        (d/transact conn [{:db/ident :idx/docs :db.secondary/type kd/index-type
+                           :db.secondary/attrs [:doc/data]
+                           :db.secondary/config {:path base :index-paths index-paths}}])
+        (f conn base)
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(defn- put-doc! [conn doc]
+  (get-in (d/transact conn [{:db/id -1 :doc/data (kd/encode-doc doc)}]) [:tempids -1]))
+
+;; ---------------------------------------------------------------------------
+
+(deftest query-into-documents
+  (with-conn [[:address :city] [:age]]
+    (fn [conn _base]
+      (let [ada  (put-doc! conn {:name "Ada"  :age 30 :address {:city "Berlin"}})
+            _bob (put-doc! conn {:name "Bob"  :age 45 :address {:city "Berlin"}})
+            _cleo(put-doc! conn {:name "Cleo" :age 55 :address {:city "Oslo"}})]
+        (testing "equality on a NESTED path inside an opaque blob"
+          (let [berlin (d/q '[:find [?e ...] :where
+                              [(konserve-lmdb.datahike/doc= :idx/docs [:address :city] "Berlin") [[?e]]]]
+                            @conn)]
+            (is (= 2 (count berlin)))
+            (is (every? #(instance? Long %) berlin))
+            (is (contains? (set berlin) ada))))
+        (testing "range on a nested path, ordered, binding the value"
+          (let [rows (d/q '[:find ?v ?e :where
+                            [(konserve-lmdb.datahike/doc-range :idx/docs [:age] 40 60) [[?e ?v]]]]
+                          @conn)]
+            (is (= [45 55] (sort (map first rows))))))
+        (testing "a value nobody has yields nothing"
+          (is (empty? (d/q '[:find [?e ...] :where
+                             [(konserve-lmdb.datahike/doc= :idx/docs [:address :city] "Paris") [[?e]]]]
+                           @conn))))))))
+
+(deftest arrays-index-each-element
+  (with-conn [[:tags]]
+    (fn [conn _base]
+      (put-doc! conn {:name "a" :tags ["red" "blue"]})
+      (put-doc! conn {:name "b" :tags ["blue" "green"]})
+      (testing "a contains-query matches any element of the array value"
+        (is (= 2 (count (d/q '[:find [?e ...] :where
+                               [(konserve-lmdb.datahike/doc= :idx/docs [:tags] "blue") [[?e]]]]
+                             @conn))))
+        (is (= 1 (count (d/q '[:find [?e ...] :where
+                               [(konserve-lmdb.datahike/doc= :idx/docs [:tags] "red") [[?e]]]]
+                             @conn))))))))
+
+(deftest retraction-removes-from-index
+  (with-conn [[:address :city]]
+    (fn [conn _base]
+      (let [ada  {:name "Ada" :address {:city "Berlin"}}
+            eid  (put-doc! conn ada)
+            _bob (put-doc! conn {:name "Bob" :address {:city "Berlin"}})]
+        (d/transact conn [[:db/retract eid :doc/data (kd/encode-doc ada)]])
+        (let [berlin (set (d/q '[:find [?e ...] :where
+                                 [(konserve-lmdb.datahike/doc= :idx/docs [:address :city] "Berlin") [[?e]]]]
+                               @conn))]
+          (is (not (contains? berlin eid)) "retracted entity is gone from the index")
+          (is (= 1 (count berlin))))))))
+
+(deftest sec-value-round-trips
+  (with-conn [[:name]]
+    (fn [conn _base]
+      (let [doc {:name "Ada" :address {:city "Berlin"} :tags ["x" "y"]}
+            eid (put-doc! conn doc)
+            idx (get-in @conn [:secondary-indices :idx/docs])
+            bytes (sec/-sec-value idx :doc/data eid)]
+        (is (bytes? bytes))
+        (is (= doc (boring/decode bytes)) "the full document is recoverable for backup")))))
+
+;; ---- durability + branching, at the index level ----
+
+(deftest durable-flush-and-restore
+  (let [base (tmp)
+        idx  (sec/create-index kd/index-type
+                               {:attrs #{:doc/data} :path base :index-paths [[:city]]} nil)]
+    (sec/-transact idx {:datom (dd/datom 1 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
+    (sec/-transact idx {:datom (dd/datom 2 :doc/data (kd/encode-doc {:city "Oslo"})) :added? true})
+    (let [km (sec/-sec-flush idx nil :db)]
+      (is (= kd/index-type (:type km)))
+      (.close ^java.io.Closeable idx)
+      (let [skeleton (sec/create-index kd/index-type {:attrs #{:doc/data} :path base :branch "db"} nil)
+            restored (sec/-sec-restore skeleton nil km)]
+        (is (= #{1} (set (es/entity-bitset-seq (sec/-search restored {:path [:city] :eq "Berlin"} nil)))))
+        (.close ^java.io.Closeable restored)))))
+
+(deftest branch-is-isolated
+  (let [base (tmp)
+        idx  (sec/create-index kd/index-type {:attrs #{:doc/data} :path base :index-paths [[:city]]} nil)]
+    (sec/-transact idx {:datom (dd/datom 1 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
+    (let [branched (sec/-sec-branch idx nil :db :feature)]
+      (is (= #{1} (set (es/entity-bitset-seq (sec/-search branched {:path [:city] :eq "Berlin"} nil))))
+          "branch sees the parent's data")
+      (sec/-transact branched {:datom (dd/datom 9 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
+      (.close ^java.io.Closeable branched)
+      (let [src (s/connect-store (str base "/db") :navigable? true)]
+        (try
+          (is (empty? (filter (fn [k] (= 9 (nth k 3)))
+                              (s/scan-keys src {:prefix [:idx [:city] "Berlin"]})))
+              "source branch never saw the fork's later write")
+          (finally (s/release-store src)))))))
