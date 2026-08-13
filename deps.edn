@@ -33,6 +33,12 @@
          :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
          :main-opts ["-m" "kaocha.runner"]}
 
+  ;; Physical-fork integration tests (konserve-lmdb.fork). Environment-specific:
+  ;; needs a ZFS sandbox + the prefix-guarded mount helper, so the test SKIPS
+  ;; itself when they are absent. Not part of the default suite.
+  :zfs {:extra-paths ["test-zfs"]
+        :jvm-opts ["--enable-native-access=ALL-UNNAMED"]}
+
   ;; Projection profile -- see konserve-lmdb.projection-profile
   :bench-projection {:extra-paths ["bench"]
                      :jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Xmx4g"]
