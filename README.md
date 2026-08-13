@@ -218,6 +218,41 @@ Two things worth knowing:
   keys sort by (type, length, content), so `"z"` sorts after `"aa"` and
   negative integers sort last.
 
+### Keys: supported types and ordering
+
+Because keys are stored in **value order** (format v2), the encoding only accepts
+types it can lay out order-preservingly. Supported key types:
+
+| Type | Notes |
+|---|---|
+| `nil` | |
+| boolean | `false` < `true` |
+| integer | any `Long`/`Integer`/`Short`/`Byte`, widened to `Long` |
+| double | `Double`/`Float`; `NaN` is **rejected** (it has no order) |
+| string | ordered by Unicode **codepoint** (UTF-8 byte order) |
+| keyword, symbol | ordered by their `namespace/name` string |
+| `java.util.UUID` | |
+| `java.util.Date` | epoch **millis** (a `java.sql.Timestamp` key truncates to millis) |
+| `java.time.Instant` | epoch **seconds + nanos** (full nanosecond precision) |
+| sequences | vectors/lists/seqs, compared element-by-element |
+
+Anything else — maps, sets, ratios, bigints, `char` — **throws at write time**
+rather than being silently coerced. This is deliberate for a beta: a key you
+cannot order back is a key you cannot range-scan, so it fails loudly instead.
+(konserve's own EDN keyspace is wider; these are the types this store can
+*order*. Support for more can be added later without a format change, since each
+gets its own tag.)
+
+Two ordering caveats worth knowing:
+
+- **Types are segregated by tag — there is no cross-type numeric order.** All
+  integers sort before all doubles, so `5 < 5.5 < 6` does **not** hold if you mix
+  `Long` and `Double` in one keyspace. Likewise a `Date` and an `Instant` at the
+  same instant do not sort together. Keep one type per key position.
+- **Strings order by codepoint**, which is UTF-8 byte order. Clojure's `compare`
+  uses UTF-16 code-unit order; the two disagree only on supplementary
+  (astral-plane) characters. The codepoint order is the one scans see.
+
 ### Projection (reading one field without decoding the blob)
 
 `project` walks a key range and pulls one field out of each stored value
@@ -461,8 +496,17 @@ Three things to know:
 
 ### Migrating a v1 store
 
-Stores created before format v2 keep working, with a warning at connect. To get
-ordered access, migrate:
+**Do you have to migrate? No.** A store created before format v2 keeps working
+untouched — it stays a v1 store forever, with one warning logged at connect. Its
+keys remain v1 (buffer) keys for the whole store; new writes are never silently
+mixed into v2 (v1 and v2 keys are byte-indistinguishable, so mixing would corrupt
+ordering). New *values*, however, are written in the current boring format, so an
+actively-written v1 store ends up with old values in the legacy layout and new
+ones in boring — both decode fine, nothing breaks. What a v1 store cannot do is
+the ordered-key features: `scan` / `scan-keys` / `project` and versioned history
+all refuse on it. Migrating is how you opt into those.
+
+To get ordered access, migrate:
 
 ```clojure
 (require '[konserve-lmdb.migrate :as mig])
@@ -515,6 +559,14 @@ Swap and delete the source once you are satisfied.
 - `:type-handlers` — **legacy.** A `konserve-lmdb.buffer` registry, consulted
   only to *decode* old v1 (buffer-encoded) blobs that carried custom types. New
   writes never use it. Leave it unset unless you are reading a pre-boring store.
+- `:versioned? true` — append a new version on every write instead of
+  overwriting, enabling `history` / `as-of` / `latest` (see
+  [Versioned Stores](#versioned-stores-experimental)). Fixed at creation: a store
+  cannot be reopened with the other setting, because it changes what `dissoc`
+  means.
+- `:format :v1|:v2` — force the key format instead of detecting it. A new store
+  defaults to v2; an existing one keeps what it was created with. Opening a v1
+  store with `:format :v2` throws rather than corrupting it — migrate instead.
 
 **Environment Flags:**
 
@@ -756,6 +808,30 @@ Bytes in, bytes out — the caller owns value encoding.
 - `(multi-put store kvs)` - Store multiple `[key value-bytes]` pairs atomically
 - `(multi-get store keys)` - Get multiple values as bytes
 
+### Ordered access & projection (konserve-lmdb.store)
+
+Format v2 only; these refuse on a v1 store.
+
+- `(scan store range-spec)` — ordered `[key value]` pairs over a range (a Range: seqable/reducible/counted)
+- `(scan-keys store range-spec)` — ordered keys only, reads no value pages
+- `(project store range-spec path)` — `[key projected]` over a range, without materialising values (needs `:navigable?`)
+- `(project-reduce store range-spec paths f init)` — reduce a multi-field projection over a range
+
+### Versioned / temporal (konserve-lmdb.store)
+
+`:versioned? true` stores only; each write appends a version keyed by an HLC coordinate.
+
+- `(latest store key)` — current decoded value, or nil
+- `(as-of store key pin)` — decoded value as of a pin (from `current-sequence` or `versioned/with-pin`)
+- `(history store key)` — every `[sequence value]`, newest first, decoded
+- `(current-sequence store)` — allocate and return the current sequence (take a pin, or feed `gc!`)
+- `(gc! store registry opts)` — collect versions no live pin can reach
+- `(compact! store path)` — copy the store to `path` omitting free pages (the only way to shrink the file)
+
+### Migration (konserve-lmdb.migrate)
+
+- `(migrate-store! from-path to-path & opts)` — copy a v1 store to a new v2 store (source untouched)
+
 ### Konserve Protocols
 
 The store implements all standard konserve protocols:
@@ -764,6 +840,19 @@ The store implements all standard konserve protocols:
 - `PKeyIterable` - keys enumeration
 - `PMultiKeyEDNValueStore` - multi-get, multi-assoc, multi-dissoc
 - `PLockFreeStore` - indicates MVCC-based concurrency
+
+## Experimental namespaces
+
+Beyond the core store, a few **experimental** namespaces ship behind their own
+deps.edn aliases so their dependencies stay opt-in. Their APIs may change.
+
+| Namespace | What it does | Alias |
+|---|---|---|
+| `konserve-lmdb.fork` | Physical, O(1) fork of a *whole* store via filesystem copy-on-write (ZFS today). A fork duplicates every key in constant time, the copies sharing blocks until they diverge — a cheap read replica, throwaway experiment, or live backup. Privilege modes (`:direct` / `:sudo` / guarded helper) are in the namespace docstring. | `:zfs` |
+| `konserve-lmdb.pss` | A boring tag-registry carrying [persistent-sorted-set](https://github.com/replikativ/persistent-sorted-set) (and datahike) handlers, to pass as `:registry` — so a PSS can be stored and navigated in place. | `:yggdrasil` |
+| `konserve-lmdb.yggdrasil` | A [yggdrasil](https://github.com/replikativ/yggdrasil) adapter that maps its clone=branch model onto ZFS forks, turning a store into a branchable, durable history. | `:yggdrasil` |
+
+These are not required for normal use and are not on the default classpath.
 
 ## Development
 
