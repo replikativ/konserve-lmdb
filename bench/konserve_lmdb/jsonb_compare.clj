@@ -7,7 +7,7 @@
      clojure -M:bench-jsonb --rows 500 --dir /mnt/somewhere
 
    WHAT IS BEING TESTED, stated so the result can falsify it. From
-   `doc/sota-evaluation.md`, which read the Postgres source before writing this:
+   `.internal/sota-evaluation.md`, which read the Postgres source before writing this:
 
      Projection beats JSONB path extraction on LARGE documents because of
      DETOAST, not because of indexing -- and the advantage grows with document

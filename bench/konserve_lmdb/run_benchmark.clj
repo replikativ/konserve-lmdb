@@ -78,8 +78,8 @@
         kv-encoded (mapv (fn [[k v]] [(kk/store-key k) (buf/encode v)]) kvs)]
     (try
       (let [mean-us (bench-and-report "native put"
-                      #(doseq [[kb vb] kv-encoded]
-                         (n/lmdb-put env kb vb)))]
+                                      #(doseq [[kb vb] kv-encoded]
+                                         (n/lmdb-put env kb vb)))]
         (/ (count kvs) (/ mean-us 1e6)))  ; ops/sec
       (finally
         (n/close-env env)))))
@@ -92,9 +92,9 @@
       (doseq [[k v] kvs]
         (n/lmdb-put env (kk/store-key k) (buf/encode v)))
       (let [mean-us (bench-and-report "native get"
-                      #(doseq [kb keys-encoded]
-                         (when-let [bs (n/lmdb-get env kb)]
-                           (buf/decode bs))))]
+                                      #(doseq [kb keys-encoded]
+                                         (when-let [bs (n/lmdb-get env kb)]
+                                           (buf/decode bs))))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (n/close-env env)))))
@@ -104,7 +104,7 @@
         kv-encoded (mapv (fn [[k v]] [(kk/store-key k) (buf/encode v)]) kvs)]
     (try
       (let [mean-us (bench-and-report "native batch"
-                      #(n/lmdb-multi-put env kv-encoded))]
+                                      #(n/lmdb-multi-put env kv-encoded))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (n/close-env env)))))
@@ -123,8 +123,8 @@
   (let [s (store/connect-store path)]
     (try
       (let [mean-us (bench-and-report "direct put"
-                      #(doseq [[k v] kvs]
-                         (dput s k v)))]
+                                      #(doseq [[k v] kvs]
+                                         (dput s k v)))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
@@ -136,8 +136,8 @@
       (doseq [[k v] kvs] (dput s k v))
       (let [ks (keys kvs)
             mean-us (bench-and-report "direct get"
-                      #(doseq [k ks]
-                         (dget s k)))]
+                                      #(doseq [k ks]
+                                         (dget s k)))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
@@ -159,7 +159,7 @@
         kv-encoded (mapv (fn [[k v]] [k (buf/encode v)]) kvs)]
     (try
       (let [mean-us (bench-and-report "direct multi-put"
-                      #(store/multi-put s kv-encoded))]
+                                      #(store/multi-put s kv-encoded))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
@@ -170,8 +170,8 @@
   (let [s (store/connect-store path)]
     (try
       (let [mean-us (bench-and-report "konserve put"
-                      #(doseq [[k v] kvs]
-                         (k/assoc s k v {:sync? true})))]
+                                      #(doseq [[k v] kvs]
+                                         (k/assoc s k v {:sync? true})))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
@@ -183,8 +183,8 @@
       (doseq [[k v] kvs] (k/assoc s k v {:sync? true}))
       (let [ks (keys kvs)
             mean-us (bench-and-report "konserve get"
-                      #(doseq [k ks]
-                         (k/get s k nil {:sync? true})))]
+                                      #(doseq [k ks]
+                                         (k/get s k nil {:sync? true})))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
@@ -193,7 +193,7 @@
   (let [s (store/connect-store path)]
     (try
       (let [mean-us (bench-and-report "konserve multi-assoc"
-                      #(k/multi-assoc s kvs {:sync? true}))]
+                                      #(k/multi-assoc s kvs {:sync? true}))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
@@ -212,8 +212,8 @@
   (let [s (store/connect-store path)]
     (try
       (let [mean-us (bench-and-report "konserve multi-assoc (immutable)"
-                      #(k/multi-assoc s kvs nil {:sync? true
-                                                 :meta-all {:immutable? true}}))]
+                                      #(k/multi-assoc s kvs nil {:sync? true
+                                                                 :meta-all {:immutable? true}}))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (store/release-store s)))))
@@ -225,8 +225,8 @@
     (try
       (dl/open-dbi lmdb "bench")
       (let [mean-us (bench-and-report "datalevin put"
-                      #(doseq [[k v] kvs]
-                         (dl/transact-kv lmdb [[:put "bench" (name k) v :string :nippy]])))]
+                                      #(doseq [[k v] kvs]
+                                         (dl/transact-kv lmdb [[:put "bench" (name k) v :string :nippy]])))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (dl/close-kv lmdb)))))
@@ -240,8 +240,8 @@
         (dl/transact-kv lmdb [[:put "bench" (name k) v :string :nippy]]))
       (let [ks (keys kvs)
             mean-us (bench-and-report "datalevin get"
-                      #(doseq [k ks]
-                         (dl/get-value lmdb "bench" (name k) :string :nippy)))]
+                                      #(doseq [k ks]
+                                         (dl/get-value lmdb "bench" (name k) :string :nippy)))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (dl/close-kv lmdb)))))
@@ -252,7 +252,7 @@
       (dl/open-dbi lmdb "bench")
       (let [txs (mapv (fn [[k v]] [:put "bench" (name k) v :string :nippy]) kvs)
             mean-us (bench-and-report "datalevin batch"
-                      #(dl/transact-kv lmdb txs))]
+                                      #(dl/transact-kv lmdb txs))]
         (/ (count kvs) (/ mean-us 1e6)))
       (finally
         (dl/close-kv lmdb)))))

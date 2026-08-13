@@ -6,7 +6,7 @@
      clojure -M:bench-composite
      clojure -M:bench-composite --rows 20000 --pad 400
 
-   WHY THIS SHAPE. `doc/sota-evaluation.md` scopes the claim to exactly this and
+   WHY THIS SHAPE. `.internal/sota-evaluation.md` scopes the claim to exactly this and
    no wider:
 
      We make \"I did not index that field\" affordable. For indexed fields
