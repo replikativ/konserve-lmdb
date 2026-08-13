@@ -24,7 +24,8 @@
 (deftest ^:integration adapter-passes-yggdrasil-compliance
   (if-not (available?)
     (println "konserve-lmdb.yggdrasil-test: ZFS sandbox/helper absent -- SKIPPING")
-    (let [backend (fork/zfs-backend {:helper helper})
+    (let [backend (fork/zfs-backend {:pool "rpool" :prefix "klmdb-lab" :mount-base "/klmdb-lab"
+                                     :mount {:helper helper}})
           run     (str "cmp" (subs (str (random-uuid)) 0 8))
           n       (atom 0)
           created (atom [])

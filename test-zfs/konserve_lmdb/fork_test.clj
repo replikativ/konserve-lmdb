@@ -30,7 +30,8 @@
   (if-not (available?)
     (println "konserve-lmdb.fork-test: ZFS sandbox/helper absent -- SKIPPING")
     (testing "fork! duplicates a whole store O(1); the copies are independent"
-      (let [backend (fork/zfs-backend {:helper helper :pool pool :prefix prefix})
+      (let [backend (fork/zfs-backend {:pool pool :prefix prefix :mount-base "/klmdb-lab"
+                                       :mount {:helper helper}})
             a "itforka", b "itforkb"]
         (doseq [n [b a]] (try (fork/destroy! backend n) (catch Exception _)))  ; clean slate
         (try
