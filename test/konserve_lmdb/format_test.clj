@@ -191,24 +191,36 @@
         (finally (delete-dir (File. path)))))))
 
 (deftest sequence-is-monotonic-and-durable
+  ;; The version coordinate is a 64-bit HLC, so it is strictly monotonic and
+  ;; unique (not the old contiguous 1,2,3 counter) and carries wall-clock time.
   (let [path (tmp-path)]
     (try
       (let [store (s/connect-store path)]
         (try
-          (is (= [1 2 3] (vec (for [_ (range 3)]
-                                (n/with-write-txn [txn (:env store)]
-                                  (s/next-sequence! txn))))))
+          (let [now    (System/currentTimeMillis)
+                coords (vec (for [_ (range 3)]
+                              (n/with-write-txn [txn (:env store)]
+                                (s/next-sequence! txn))))]
+            (is (apply < coords) "strictly monotonic")
+            (is (apply distinct? coords) "and unique")
+            (is (<= (Math/abs (- now (bit-shift-right (long (first coords)) 16))) 1000)
+                "the high bits carry wall-clock milliseconds"))
           (finally (s/release-store store))))
-      (testing "and it resumes after reopen rather than restarting"
-        (let [store (s/connect-store path)]
-          (try
-            (is (= 4 (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))))
-            (finally (s/release-store store)))))
+      (testing "and it never goes backwards across a reopen (durable)"
+        (let [before (let [store (s/connect-store path)]
+                       (try (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))
+                            (finally (s/release-store store))))
+              after  (let [store (s/connect-store path)]
+                       (try (n/with-write-txn [txn (:env store)] (s/next-sequence! txn))
+                            (finally (s/release-store store))))]
+          (is (< before after) "the coordinate resumes strictly ahead of the persisted one")))
       (finally (delete-dir (File. path))))))
 
 (deftest sequence-never-repeats-under-concurrency
-  (testing "a repeat would mean two versions colliding on one key -- the exact
-            failure a wall clock would cause"
+  (testing "a repeat would mean two versions colliding on one key -- the hazard a
+            bare wall clock would cause. The HLC's logical low bits break
+            same-millisecond ties, so even a burst hands out only distinct
+            coordinates (non-contiguous is fine; a collision is not)."
     (let [path (tmp-path)]
       (try
         (let [store (s/connect-store path)]
@@ -221,8 +233,7 @@
                                doall
                                (mapcat deref))]
               (is (= 200 (count results)))
-              (is (apply distinct? results) "no sequence may be handed out twice")
-              (is (= (set (range 1 201)) (set results)) "and none may be skipped"))
+              (is (apply distinct? results) "no coordinate may be handed out twice"))
             (finally (s/release-store store))))
         (finally (delete-dir (File. path)))))))
 

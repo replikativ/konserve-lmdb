@@ -100,21 +100,44 @@
 (defn- u64-> ^long [^bytes bs]
   (.getLong (java.nio.ByteBuffer/wrap bs)))
 
-(defn next-sequence!
-  "Allocate the next store sequence, inside the caller's write transaction.
+(def ^:const hlc-logical-bits
+  "Low bits of the HLC coordinate reserved for the logical counter; the high
+   48 bits are wall-clock milliseconds. 16 bits = 65536 writes per millisecond
+   before the logical carries into the next millisecond."
+  16)
 
-   A COUNTER, NOT A CLOCK. The sequence becomes part of a versioned key, so a
-   clock would be data loss twice over: two writes to one key in the same
-   millisecond would produce the identical LMDB key and the second would
-   silently overwrite the first, and across processes a skewed or NTP-stepped
-   clock could write a later value at an earlier position, which `-get` would
-   then never return.
+(defn next-sequence!
+  "Allocate the next version coordinate -- a 64-bit HYBRID LOGICAL CLOCK (HLC)
+   -- inside the caller's write transaction.
+
+   The coordinate becomes part of a versioned key, so it must be strictly
+   monotonic, unique, and order-preserving. A bare wall clock is none of those:
+   two writes in the same millisecond collide on the IDENTICAL key (the second
+   overwrites the first), and a stepped/NTP-skewed clock can place a later write
+   at an earlier position, which `-get` then never returns. An HLC fixes both --
+   high 48 bits are wall-clock millis, low 16 are a logical counter:
+
+     hlc = if now-ms is beyond `last`  then (now-ms << 16)     ; fresh millisecond
+           else                             (last + 1)         ; same/earlier ms:
+                                                               ; bump the logical,
+                                                               ; carrying into the
+                                                               ; ms bits on overflow
+                                                               ; -- monotonic even
+                                                               ; when the clock
+                                                               ; repeats or steps back.
+
+   So it keeps every guarantee the old counter gave (monotonic, unique, no
+   overwrite) and ALSO carries wall-clock meaning in its high bits, which is what
+   makes time-based `since`/`as-of`/retention possible.
 
    Atomic because LMDB has exactly one writer and this read-modify-write runs
-   inside that writer's transaction."
+   inside that writer's transaction. Seamless over a pre-HLC (counter) store: an
+   HLC is astronomically larger than any counter value, so the first HLC write
+   sorts after every existing version -- monotonicity holds, no migration."
   ^long [txn]
-  (let [cur (if-let [bs (n/get-in-txn txn sequence-key)] (u64-> bs) 0)
-        nxt (inc cur)]
+  (let [prev (if-let [bs (n/get-in-txn txn sequence-key)] (u64-> bs) 0)
+        now  (bit-shift-left (System/currentTimeMillis) hlc-logical-bits)
+        nxt  (if (pos? (Long/compareUnsigned now prev)) now (unchecked-inc prev))]
     (n/put-in-txn txn sequence-key (->u64 nxt))
     nxt))
 

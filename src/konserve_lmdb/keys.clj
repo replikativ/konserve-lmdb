@@ -281,14 +281,16 @@
     (.toByteArray out)))
 
 (defn versioned-key
-  "Mode B store key for `k` at sequence `seq-no`.
+  "Mode B store key for `k` at version coordinate `seq-no`.
 
-   `seq-no` is a store sequence allocated inside the write transaction, NOT a
-   clock. Wall-clock milliseconds cannot be used: the value is part of the key,
-   so two writes to one key in the same millisecond produce the IDENTICAL LMDB
-   key and the second silently overwrites the first -- and across processes a
-   skewed clock can write a later value at an earlier position, which `-get`
-   then never returns."
+   `seq-no` is the store's version coordinate, a 64-bit HYBRID LOGICAL CLOCK
+   allocated inside the write transaction (see `store/next-sequence!`). It is
+   order-preserving here (`ordered-long`), so versions of `k` sort by time. A
+   bare wall clock could not be used -- two writes to one key in the same
+   millisecond would produce the IDENTICAL key and the second would overwrite
+   the first, and a skewed clock could place a later write at an earlier
+   position -- but the HLC's logical low bits and monotonic advance remove both
+   hazards while keeping the wall-clock meaning in the high bits."
   ^bytes [k ^long seq-no]
   (let [out (ByteArrayOutputStream. 40)]
     (.write out tag-vector)
