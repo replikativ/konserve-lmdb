@@ -848,7 +848,7 @@ deps.edn aliases so their dependencies stay opt-in. Their APIs may change.
 
 | Namespace | What it does | Alias |
 |---|---|---|
-| `konserve-lmdb.fork` | Physical, O(1) fork of a *whole* store via filesystem copy-on-write (ZFS today). A fork duplicates every key in constant time, the copies sharing blocks until they diverge — a cheap read replica, throwaway experiment, or live backup. Privilege modes (`:direct` / `:sudo` / guarded helper) are in the namespace docstring. | `:zfs` |
+| `konserve-lmdb.fork` | Physical, O(1) fork of a *whole* store via filesystem copy-on-write (ZFS today). A fork duplicates every key in constant time, the copies sharing blocks until they diverge — a cheap read replica, throwaway experiment, or live backup. See [doc/FORKING.md](doc/FORKING.md). | `:zfs` |
 | `konserve-lmdb.pss` | A boring tag-registry carrying [persistent-sorted-set](https://github.com/replikativ/persistent-sorted-set) (and datahike) handlers, to pass as `:registry` — so a PSS can be stored and navigated in place. | `:yggdrasil` |
 | `konserve-lmdb.yggdrasil` | A [yggdrasil](https://github.com/replikativ/yggdrasil) adapter that maps its clone=branch model onto ZFS forks, turning a store into a branchable, durable history. | `:yggdrasil` |
 
