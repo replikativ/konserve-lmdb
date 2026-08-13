@@ -133,7 +133,8 @@
 ;; ---------------------------------------------------------------------------
 ;; The index
 
-(declare release-store-quietly copy-branch! index-doc! unindex-doc! columnar-aggregate)
+(declare release-store-quietly copy-branch! index-doc! unindex-doc! columnar-aggregate
+         eid->hash project-hash)
 
 (defrecord DocIndex [store base branch attrs index-paths]
   sec/ISecondaryIndex
@@ -155,15 +156,25 @@
     ;; the path, so this is always answerable for an indexed path.
     true)
 
-  (-slice-ordered [_ {:keys [path eq from to] :as _qs} entity-filter _attr direction limit]
+  (-slice-ordered [this {:keys [path eq from to project] :as _qs} entity-filter _attr direction limit]
     (let [range (cond-> (idx-range path eq from to)
                   (= :desc direction) (assoc :reverse? true)
-                  limit (assoc :limit limit))]
-      (into []
-            (comp (filter (fn [kk] (or (nil? entity-filter)
-                                       (es/entity-bitset-contains? entity-filter (long (nth kk 3))))))
-                  (map (fn [kk] {:entity-id (long (nth kk 3)) :value (nth kk 2)})))
-            (s/scan-keys store range))))
+                  limit (assoc :limit limit))
+          keep? (fn [eid] (or (nil? entity-filter)
+                              (es/entity-bitset-contains? entity-filter (long eid))))]
+      (if project
+        ;; `:project` binds a DIFFERENT field per matched doc: `scan` yields the
+        ;; row's content hash, and we project the requested path from it
+        ;; zero-copy. This is the datalog SELECT of an un-indexed field.
+        (into []
+              (comp (filter (fn [[kk _h]] (keep? (nth kk 3))))
+                    (map (fn [[kk h]] {:entity-id (long (nth kk 3))
+                                       :value (project-hash this h project nil)})))
+              (s/scan store range))
+        (into []
+              (comp (filter (fn [kk] (keep? (nth kk 3))))
+                    (map (fn [kk] {:entity-id (long (nth kk 3)) :value (nth kk 2)})))
+              (s/scan-keys store range)))))
 
   (-indexed-attrs [_] attrs)
 
@@ -392,4 +403,15 @@
   "Datalog: `[(konserve-lmdb.datahike/doc-range :idx <path> <lo> <hi>) [[?e ?v]]]`.
   Binds ?e and the <path> value ?v for documents whose <path> is in [lo, hi],
   ascending. Planner marker."
+  [& _] true)
+
+(defn ^{:datahike/external-engine
+        {:index-key 0 :binding-columns [:entity-id :value] :input-vars :all-bound
+         :query-spec-fn (fn [args] {:path (nth args 0) :eq (nth args 1) :project (nth args 2)})
+         :cost-model (fn [_db _idx _args _n] {:estimated-card 10})}}
+  doc-project
+  "Datalog: `[(konserve-lmdb.datahike/doc-project :idx <filter-path> <value> <project-path>) [[?e ?v]]]`.
+  For every document with <value> at <filter-path>, binds ?e and ?v = the
+  document's value at <project-path> -- read zero-copy, so the projected field
+  need not be indexed. Planner marker."
   [& _] true)

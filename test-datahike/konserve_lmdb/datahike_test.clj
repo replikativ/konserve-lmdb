@@ -93,6 +93,50 @@
         (is (bytes? bytes))
         (is (= doc (boring/decode bytes)) "the full document is recoverable for backup")))))
 
+(deftest join-guided-by-bitmap
+  (with-conn [[:address :city]]
+    (fn [conn _base]
+      ;; a normal PRIMARY attribute lives alongside the secondary-only document
+      (d/transact conn [{:db/ident :person/name :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:person/name "Ada"  :doc/data (kd/encode-doc {:address {:city "Berlin"}})}
+                        {:person/name "Bob"  :doc/data (kd/encode-doc {:address {:city "Berlin"}})}
+                        {:person/name "Cleo" :doc/data (kd/encode-doc {:address {:city "Oslo"}})}])
+      (testing "doc= narrows ?e via its EntityBitSet; the join to a primary attr follows it"
+        (is (= #{"Ada" "Bob"}
+               (set (d/q '[:find [?n ...] :where
+                           [(konserve-lmdb.datahike/doc= :idx/docs [:address :city] "Berlin") [[?e]]]
+                           [?e :person/name ?n]]
+                         @conn))))))))
+
+(deftest datalog-projection-of-unindexed-field
+  (with-conn [[:address :city]]
+    (fn [conn _base]
+      (d/transact conn [{:doc/data (kd/encode-doc {:name "Ada" :address {:city "Berlin"}})}
+                        {:doc/data (kd/encode-doc {:name "Bob" :address {:city "Berlin"}})}
+                        {:doc/data (kd/encode-doc {:name "Cleo" :address {:city "Oslo"}})}])
+      (testing "doc-project: filter on the indexed city, bind the UN-indexed :name"
+        (is (= #{"Ada" "Bob"}
+               (set (d/q '[:find [?v ...] :where
+                           [(konserve-lmdb.datahike/doc-project :idx/docs [:address :city] "Berlin" [:name]) [[?e ?v]]]]
+                         @conn))))))))
+
+(deftest cardinality-one-supersession
+  (with-conn [[:address :city]]
+    (fn [conn _base]
+      (d/transact conn [{:db/ident :person/id :db/valueType :db.type/long
+                         :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:person/id 1 :doc/data (kd/encode-doc {:address {:city "Berlin"}})}])
+      ;; re-assoc a new document to the SAME entity: retract-old + assert-new
+      (d/transact conn [{:person/id 1 :doc/data (kd/encode-doc {:address {:city "Oslo"}})}])
+      (testing "the superseded value is gone from the index; the new one is present"
+        (is (empty? (d/q '[:find [?e ...] :where
+                           [(konserve-lmdb.datahike/doc= :idx/docs [:address :city] "Berlin") [[?e]]]]
+                         @conn)))
+        (is (= 1 (count (d/q '[:find [?e ...] :where
+                               [(konserve-lmdb.datahike/doc= :idx/docs [:address :city] "Oslo") [[?e]]]]
+                             @conn))))))))
+
 ;; ---- zero-copy read side (project / project-reduce) ----
 
 (deftest zero-copy-field-projection
