@@ -21,3 +21,7 @@ hs_err_pid*.log
 
 # Test artifacts
 /tmp/
+
+# development artifacts, kept locally but not shipped
+/.internal/
+/bench/results/

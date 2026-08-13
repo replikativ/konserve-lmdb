@@ -4,7 +4,8 @@
             [konserve.core :as k]
             [konserve.utils :as utils]
             [konserve-lmdb.store :as s]
-            [konserve-lmdb.buffer :as buf])
+            [konserve-lmdb.buffer :as buf]
+            [boring.core :as boring])
   (:import [java.io File]
            [java.nio ByteBuffer]
            [java.util UUID]))
@@ -166,19 +167,30 @@
                             (let [^ByteBuffer b buffer]
                               (->Point (.getLong b) (.getLong b)))))
           registry (buf/create-handler-registry [point-handler] {})
-          ;; Create a new store with the type handler registry
+          ;; LEGACY ENCODING. Buffer type handlers describe the buffer format,
+          ;; so they only apply to it -- a store writing boring needs a boring
+          ;; registry instead, which `custom-types-through-boring` covers.
+          ;; Both are kept because both are real: blobs written before this
+          ;; store spoke boring are still on disk and still decode.
           path (str "/tmp/konserve-lmdb-custom-type-test-" (UUID/randomUUID))
           store (s/connect-store path :type-handlers registry)]
       (try
-        ;; Store Point via konserve API - this works because buffer encoder handles it
-        (k/assoc store :point (->Point 100 200) {:sync? true})
+        ;; Written as legacy BYTES: the store no longer writes that format, but
+        ;; blobs already on disk still decode, and the buffer type handlers are
+        ;; what makes a custom type in one readable.
+        (s/put store :point
+               (buf/encode-with-registry
+                registry {:meta {:key :point :type :edn} :value (->Point 100 200)}))
         (let [result (k/get store :point nil {:sync? true})]
           (is (= 100 (:x result)))
           (is (= 200 (:y result)))
           (is (instance? Point result)))
 
         ;; Nested in collections
-        (k/assoc store :points [(->Point 1 2) (->Point 3 4)] {:sync? true})
+        (s/put store :points
+               (buf/encode-with-registry
+                registry {:meta {:key :points :type :edn}
+                          :value [(->Point 1 2) (->Point 3 4)]}))
         (let [result (k/get store :points nil {:sync? true})]
           (is (= 2 (count result)))
           (is (instance? Point (first result))))
@@ -187,25 +199,122 @@
           (s/release-store store)
           (delete-dir (java.io.File. path)))))))
 
+(deftest custom-types-through-boring
+  (testing "boring writes a record NATIVELY -- the type name rides on the wire
+            as CBOR tag 27 -- so only the READ direction needs teaching. That
+            is the whole reason this migration is worth it: a handler written
+            once for boring works in every konserve backend, where a buffer
+            handler worked only here. datahike-lmdb exists solely because that
+            was not true before."
+    (let [reg (boring/register-record (boring/tag-registry)
+                                      "konserve-lmdb.store-test/Point"
+                                      map->Point)
+          path (str "/tmp/konserve-lmdb-boring-type-" (UUID/randomUUID))
+          store (s/connect-store path :registry reg)]
+      (try
+        (k/assoc store :point (->Point 100 200) {:sync? true})
+        (let [result (k/get store :point nil {:sync? true})]
+          (is (instance? Point result))
+          (is (= 100 (:x result)))
+          (is (= 200 (:y result))))
+        (testing "and nested in a collection"
+          (k/assoc store :points [(->Point 1 2) (->Point 3 4)] {:sync? true})
+          (let [result (k/get store :points nil {:sync? true})]
+            (is (= 2 (count result)))
+            (is (instance? Point (first result)))))
+        (testing "an unregistered record is not LOST -- it comes back carrying
+                  its name and fields rather than becoming a plain map"
+          (let [plain (s/connect-store (str path "-b"))]
+            (try
+              (k/assoc plain :p (->Point 7 8) {:sync? true})
+              (let [back (k/get plain :p nil {:sync? true})]
+                (is (= 7 (:x back)))
+                (is (= 8 (:y back))))
+              (finally (s/release-store plain)
+                       (delete-dir (java.io.File. (str path "-b")))))))
+        (finally
+          (s/release-store store)
+          (delete-dir (java.io.File. path)))))))
+
 (deftest refuses-an-encoding-it-cannot-honour
-  (testing "this store bypasses DefaultStore and uses its own buffer encoding,
-            so it cannot honour a serializer, compressor or encryptor. Silently
-            accepting one is the failure konserve spent a release removing from
-            the other backends: a caller who asks for boring here must be told
-            it does not apply, not handed a store that quietly wrote something
-            else."
+  (testing "This store writes boring now, so :BoringSerializer is HONOURED --
+            that is the change. Everything else is still refused rather than
+            accepted and ignored: konserve's compressor and encryptor are blob
+            HEADER machinery, and this store bypasses headers entirely for the
+            speed that is its whole reason to exist.
+
+            Refusing loudly is the point. A caller who asks for something this
+            store cannot do must be told, not handed a store that quietly
+            wrote something else -- the failure konserve spent a release
+            removing from its other backends."
     (let [dir (str "/tmp/klmdb-enc-" (System/nanoTime))]
-      (testing "asking for nothing still works"
-        (let [s (s/connect-store dir)]
-          (is (some? s))
-          (s/release-store s)))
-      (testing "the old top-level spelling is refused"
+      (testing "asking for nothing works"
+        (let [st (s/connect-store dir)]
+          (is (some? st))
+          (s/release-store st)))
+      (testing "and so does asking for boring, which is what it writes"
+        (let [st (s/connect-store (str dir "-boring")
+                                  :config {:encoding {:serializer :BoringSerializer}})]
+          (is (some? st))
+          (s/release-store st)))
+      (testing "another serializer is refused"
         (is (= :store-configuration-error
-               (:type (ex-data (try (s/connect-store (str dir "-a")
-                                                     :default-serializer :BoringSerializer)
+               (:type (ex-data (try (s/connect-store (str dir "-fress")
+                                                     :default-serializer :FressianSerializer)
                                     (catch Exception e e)))))))
-      (testing "and so is :config :encoding"
+      (testing "and so is a compressor, which this store has no header to record"
         (is (= :store-configuration-error
-               (:type (ex-data (try (s/connect-store (str dir "-b")
-                                                     :config {:encoding {:serializer :BoringSerializer}})
+               (:type (ex-data (try (s/connect-store (str dir "-cmp")
+                                                     :config {:encoding {:compressor {:type :lz4}}})
                                     (catch Exception e e))))))))))
+
+(deftest legacy-blobs-start-with-the-map-tag
+  (testing "THE INVARIANT THE FORMAT DISPATCH RESTS ON. Every value this store
+            wrote before it spoke boring is a `{:meta ... :value ...}` map, so
+            a legacy blob always starts with TAG_MAP (0x0C). CBOR encodes a map
+            as 0xa0-0xbb, or opens with 0xd9 under stringref, and 0x0c is CBOR
+            for the integer 12 -- which a konserve value never is.
+
+            So the two formats cannot collide on byte 0, and neither needs a
+            version tag: both are already self-describing there. If this ever
+            stops holding, format detection silently misreads blobs rather
+            than failing, which is why it is asserted rather than remembered."
+    (doseq [v [{:meta {:key :a} :value 1}
+               {:meta {:key :b} :value "s"}
+               {:meta {:key :c} :value [1 2 3]}
+               {:meta {:key :d} :value {:nested {:deep true}}}
+               {:meta {:key :e} :value nil}]]
+      (is (= 0x0C (bit-and (aget ^bytes (buf/encode v) 0) 0xff))
+          (str "legacy blob must start with TAG_MAP: " (pr-str v)))))
+  (testing "and boring never produces that byte for a konserve value, because
+            a konserve value is always a map"
+    (doseq [v [{:meta {:key :a} :value 1}
+               {:meta {:key :c} :value [1 2 3]}]]
+      (is (not= 0x0C (bit-and (aget ^bytes (boring/encode v) 0) 0xff))))))
+
+(deftest a-store-reads-both-formats
+  (testing "per BLOB, not per store -- switching the encoding needs no
+            migration, exactly konserve's own model. A store holds a mix
+            indefinitely and every read looks at the byte in front of it."
+    (let [path (str "/tmp/klmdb-mixed-" (UUID/randomUUID))]
+      (try
+        ;; The legacy blob is written at the BYTE level rather than through a
+        ;; write-side option, because there no longer is one -- and asserting on
+        ;; bytes is the stronger test regardless: it pins the on-disk shape a
+        ;; pre-boring store actually has, instead of trusting a code path to
+        ;; still produce it.
+        (let [legacy (s/connect-store path)]
+          (s/put legacy :old (buf/encode {:meta {:key :old :type :edn}
+                                          :value {:written "before"}}))
+          (s/release-store legacy))
+        (let [now (s/connect-store path)]
+          (try
+            (k/assoc now :new {:written "after"} {:sync? true})
+            (testing "the legacy blob still reads through the boring store"
+              (is (= {:written "before"} (k/get now :old nil {:sync? true}))))
+            (testing "and the new one reads too"
+              (is (= {:written "after"} (k/get now :new nil {:sync? true}))))
+            (testing "and both appear in keys, which decodes meta per blob"
+              (is (= #{:old :new} (set (map :key (k/keys now {:sync? true}))))))
+            (finally (s/release-store now))))
+        (finally (delete-dir (java.io.File. path)))))))
