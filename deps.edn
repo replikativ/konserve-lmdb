@@ -17,6 +17,17 @@
  {;; Local boring checkout, for exercising changes that are not yet released.
   :boring-local {:override-deps {org.replikativ/boring {:local/root "../boring"}}}
 
+  ;; Optional yggdrasil integration (temporal semantics). Provided dep, never
+  ;; forced on users. yggdrasil pins konserve 0.9.362; override to this repo's
+  ;; local konserve so both share one classpath.
+  :yggdrasil {:extra-paths ["test" "bench" "src-pss" "test-pss" "src-yggdrasil" "test-yggdrasil"]
+              :extra-deps {org.replikativ/yggdrasil {:local/root "../yggdrasil"}
+                           nrepl/nrepl {:mvn/version "1.3.0"}
+                           cider/cider-nrepl {:mvn/version "0.50.2"}}
+              :override-deps {org.replikativ/konserve {:local/root "../konserve"}}
+              :jvm-opts ["--enable-native-access=ALL-UNNAMED"
+                         "-Dclojure.compiler.direct-linking=true"]}
+
   :dev {:extra-paths ["test" "bench"]
         :extra-deps {nrepl/nrepl {:mvn/version "1.3.0"}
                      cider/cider-nrepl {:mvn/version "0.50.2"}
