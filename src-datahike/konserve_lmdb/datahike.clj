@@ -133,7 +133,7 @@
 ;; ---------------------------------------------------------------------------
 ;; The index
 
-(declare release-store-quietly copy-branch! index-doc! unindex-doc!)
+(declare release-store-quietly copy-branch! index-doc! unindex-doc! columnar-aggregate)
 
 (defrecord DocIndex [store base branch attrs index-paths]
   sec/ISecondaryIndex
@@ -181,6 +181,15 @@
     (when-let [h (k/get store [:e eid] nil {:sync? true})]
       (when-let [doc (k/get store [:doc h] nil {:sync? true})]
         (encode-doc doc))))
+
+  sec/IColumnarAggregate
+  ;; group-by / aggregate pushed straight into konserve-lmdb `project-reduce`:
+  ;; one zero-copy pass over the documents, projecting only the named fields.
+  (-columnar-aggregate [this query-spec]
+    (columnar-aggregate this query-spec nil))
+  (-columnar-aggregate [this query-spec entity-filter]
+    (columnar-aggregate this query-spec
+                        (when entity-filter (mapv long (es/entity-bitset-seq entity-filter)))))
 
   sec/IVersionedSecondaryIndex
   (-sec-flush [_ _store branch']
@@ -260,6 +269,108 @@
   [key-map _store from-branch new-branch]
   (copy-branch! (:path key-map) from-branch new-branch)
   (assoc key-map :branch (branch-name new-branch)))
+
+;; ---------------------------------------------------------------------------
+;; Read side -- exploit konserve-lmdb's zero-copy projection APIs.
+;;
+;; All documents share the `[:doc ...]` prefix, so `project-reduce` over that
+;; prefix is ONE contiguous scan of the whole collection -- the shape those APIs
+;; are fastest at. A single field of one document is a `project` over the
+;; one-key `[:doc <hash>]` range: it reads that field WITHOUT decoding the blob.
+
+(defn- eid->hash [^DocIndex idx eid]
+  (k/get (:store idx) [:e eid] nil {:sync? true}))
+
+(defn- project-hash
+  "Zero-copy projection of `path` from the document at content `h`, or `nf`."
+  [^DocIndex idx h path nf]
+  (let [res (s/project (:store idx) {:prefix [:doc h]} path nf)]
+    (if-let [row (first res)] (second row) nf)))
+
+(defn read-doc
+  "The whole decoded document for `eid`, or nil. Decodes the blob."
+  [^DocIndex idx eid]
+  (when-let [h (eid->hash idx eid)]
+    (k/get (:store idx) [:doc h] nil {:sync? true})))
+
+(defn project-field
+  "Zero-copy read of one nested `path` from `eid`'s document, or `not-found`.
+  Reads just that field out of the stored blob via konserve-lmdb `project` --
+  it never materialises the whole document."
+  ([idx eid path] (project-field idx eid path nil))
+  ([^DocIndex idx eid path not-found]
+   (if-let [h (eid->hash idx eid)]
+     (project-hash idx h path not-found)
+     not-found)))
+
+(defn project-fields
+  "A map of `path -> value` for several nested paths of `eid`'s document,
+  each read zero-copy. Absent paths map to `not-found`."
+  ([idx eid paths] (project-fields idx eid paths nil))
+  ([^DocIndex idx eid paths not-found]
+   (if-let [h (eid->hash idx eid)]
+     (into {} (map (fn [p] [p (project-hash idx h p not-found)])) paths)
+     {})))
+
+(defn aggregate
+  "Zero-copy columnar reduce over documents, via konserve-lmdb `project-reduce`.
+  `paths` is a vector of get-in paths; `f` is `(fn [acc vals] acc)` where `vals`
+  is a vector with one projected value per path (in order, nil where absent).
+
+  With no `eids`, scans the WHOLE collection in a single pass, projecting only
+  the named fields (`project-reduce` over the `[:doc]` prefix). Given an `eids`
+  seq (e.g. from a `-search`), restricts to those documents via per-document
+  `project` point-reads."
+  ([idx paths f init] (aggregate idx paths f init nil))
+  ([^DocIndex idx paths f init eids]
+   (if (nil? eids)
+     (s/project-reduce (:store idx) {:prefix [:doc] :keys? false} (vec paths) f init)
+     (reduce (fn [acc eid]
+               (if-let [h (eid->hash idx eid)]
+                 (f acc (mapv #(project-hash idx h % nil) paths))
+                 acc))
+             init eids))))
+
+;; -- IColumnarAggregate: {:group [col...] :agg [[op col]...]} over `aggregate`.
+;; A `col` is a document path (a vector), or a bare keyword treated as [kw].
+;; ops: :count :sum :min :max :avg.
+
+(defn- col->path [c] (if (sequential? c) (vec c) [c]))
+
+(defn- agg-step [op acc v]
+  (case op
+    :count (inc (long (or acc 0)))
+    :sum   (+ (double (or acc 0)) (double (or v 0)))
+    :min   (if (nil? acc) v (if (neg? (compare v acc)) v acc))
+    :max   (if (nil? acc) v (if (pos? (compare v acc)) v acc))
+    :avg   (let [[s c] (or acc [0.0 0])] [(+ s (double (or v 0))) (inc (long c))])))
+
+(defn- agg-final [op acc]
+  (if (= op :avg)
+    (let [[s c] (or acc [0.0 0])] (when (pos? (long c)) (/ s c)))
+    acc))
+
+(defn- columnar-aggregate [^DocIndex idx {:keys [group agg]} eids]
+  (let [gpaths (mapv col->path group)
+        ops    (mapv first agg)
+        apaths (mapv (fn [[_ c]] (col->path c)) agg)
+        paths  (into gpaths apaths)
+        ng     (count gpaths)
+        na     (count agg)
+        grouped (aggregate idx paths
+                           (fn [m vals]
+                             (let [gk  (vec (subvec vals 0 ng))
+                                   avs (subvec vals ng)]
+                               (update m gk
+                                       (fn [accs]
+                                         (let [accs (or accs (vec (repeat na nil)))]
+                                           (mapv (fn [i] (agg-step (nth ops i) (nth accs i) (nth avs i)))
+                                                 (range na)))))))
+                           {} eids)]
+    (mapv (fn [[gk accs]]
+            (merge (zipmap group gk)
+                   (into {} (map-indexed (fn [i [op _c]] [op (agg-final op (nth accs i))]) agg))))
+          grouped)))
 
 ;; ---------------------------------------------------------------------------
 ;; Datalog entry points (external-engine)

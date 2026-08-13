@@ -39,7 +39,7 @@
     (fn [conn _base]
       (let [ada  (put-doc! conn {:name "Ada"  :age 30 :address {:city "Berlin"}})
             _bob (put-doc! conn {:name "Bob"  :age 45 :address {:city "Berlin"}})
-            _cleo(put-doc! conn {:name "Cleo" :age 55 :address {:city "Oslo"}})]
+            _cleo (put-doc! conn {:name "Cleo" :age 55 :address {:city "Oslo"}})]
         (testing "equality on a NESTED path inside an opaque blob"
           (let [berlin (d/q '[:find [?e ...] :where
                               [(konserve-lmdb.datahike/doc= :idx/docs [:address :city] "Berlin") [[?e]]]]
@@ -92,6 +92,42 @@
             bytes (sec/-sec-value idx :doc/data eid)]
         (is (bytes? bytes))
         (is (= doc (boring/decode bytes)) "the full document is recoverable for backup")))))
+
+;; ---- zero-copy read side (project / project-reduce) ----
+
+(deftest zero-copy-field-projection
+  (with-conn [[:address :city]]
+    (fn [conn _base]
+      (let [doc {:name "Ada" :age 30 :address {:city "Berlin" :zip 10115}}
+            eid (put-doc! conn doc)
+            idx (get-in @conn [:secondary-indices :idx/docs])]
+        (testing "project-field pulls one nested field without decoding the blob"
+          (is (= "Berlin" (kd/project-field idx eid [:address :city])))
+          (is (= 30 (kd/project-field idx eid [:age])))
+          (is (= :none (kd/project-field idx eid [:missing] :none))))
+        (testing "project-fields returns several fields at once"
+          (is (= {[:name] "Ada" [:address :city] "Berlin"}
+                 (kd/project-fields idx eid [[:name] [:address :city]]))))
+        (testing "read-doc returns the whole decoded document"
+          (is (= doc (kd/read-doc idx eid))))))))
+
+(deftest columnar-aggregate-over-documents
+  (with-conn [[:city]]
+    (fn [conn _base]
+      (doseq [d [{:city "Berlin" :age 30} {:city "Berlin" :age 50}
+                 {:city "Oslo" :age 40}]]
+        (put-doc! conn d))
+      (let [idx (get-in @conn [:secondary-indices :idx/docs])]
+        (testing "aggregate: whole-collection sum via project-reduce"
+          (is (= 120.0 (kd/aggregate idx [[:age]] (fn [acc [a]] (+ acc (double a))) 0.0))))
+        (testing "-columnar-aggregate: group by city, count + avg age"
+          (let [rows (sec/-columnar-aggregate idx {:group [:city]
+                                                   :agg [[:count :city] [:avg :age]]})
+                by-city (into {} (map (juxt :city identity)) rows)]
+            (is (= 2 (get-in by-city ["Berlin" :count])))
+            (is (= 40.0 (get-in by-city ["Berlin" :avg])))
+            (is (= 1 (get-in by-city ["Oslo" :count])))
+            (is (= 40.0 (get-in by-city ["Oslo" :avg])))))))))
 
 ;; ---- durability + branching, at the index level ----
 
