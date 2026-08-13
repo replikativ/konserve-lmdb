@@ -362,20 +362,30 @@ which buys copy-on-write semantics, reads as of a point in the past, and history
 (k/assoc store :a 2 {:sync? true})
 (k/get store :a nil {:sync? true})        ;; => 2, newest version wins
 
-(v/history (:env store) :a)               ;; => ([2 <bytes>] [1 <bytes>])
-(v/as-of   (:env store) :a 1)             ;; the value as of sequence 1
+(s/history store :a)                      ;; => ([<hlc-2> 2] [<hlc-1> 1]) newest first, decoded
+;; read a past value with a pin taken earlier (see with-pin / current-sequence):
+(s/as-of   store :a a-pin)                ;; => the decoded value as of that point
 ```
+
+The store-level `s/history`, `s/as-of` and `s/latest` return **decoded** values;
+the lower-level `v/*` variants under `konserve-lmdb.versioned` return the raw
+`[coordinate bytes]` if you need them.
 
 It still satisfies `PEDNKeyValueStore` — "newest version wins" is a faithful
 implementation of a mutable document interface. `-dissoc` writes a **tombstone**
 rather than removing, so a reader holding a pin from before the delete still
 sees the value; the key reads as absent and is not listed by `keys`.
 
-**Versions are ordered by a store sequence, not a clock.** A timestamp would be
-part of the key, so two writes in the same millisecond would collide on one key
-and the second would silently overwrite the first — and a skewed clock across
-processes could write a later value at an earlier position, where `get` would
-never find it.
+**Versions are ordered by a hybrid logical clock (HLC).** The version coordinate
+is a 64-bit value: the high 48 bits are wall-clock milliseconds, the low 16 a
+logical counter advanced as `max(now, last) + 1`. It carries wall-time — which is
+what makes time-based `as-of`/`since`/retention possible — while keeping every
+guarantee a plain counter gave. A *bare* clock could not be used directly: two
+writes in the same millisecond would collide on one key and the second would
+overwrite the first, and a skewed clock across processes could place a later
+write at an earlier position. The HLC's logical low bits and monotonic advance
+remove both hazards. The key layout is unchanged (an 8-byte ordered coordinate),
+so it is seamless over a store written before the HLC.
 
 #### Garbage collection
 
@@ -484,7 +494,7 @@ Swap and delete the source once you are satisfied.
    :path "/tmp/my-store"
    :id #uuid "550e8400-e29b-41d4-a716-446655440000"
    :flags (bit-or n/MDB_NORDAHEAD n/MDB_NOTLS)
-   :type-handlers registry})  ; Custom type handlers
+   :registry registry})  ; boring tag-registry for custom types
 ```
 
 **Store options** (to `connect-store`):
@@ -499,7 +509,12 @@ Swap and delete the source once you are satisfied.
 - `:index-min N` — smallest container that earns an index node. Leave it unset;
   boring's default is chosen from measurement and this store used to override it
   with a value that excluded the one container that mattered.
-- `:type-handlers` — a boring registry for custom types.
+- `:registry` — a **boring** tag-registry for custom types. This is the current
+  path: it governs how boring encodes and decodes your values (see
+  [Custom types](#custom-types)).
+- `:type-handlers` — **legacy.** A `konserve-lmdb.buffer` registry, consulted
+  only to *decode* old v1 (buffer-encoded) blobs that carried custom types. New
+  writes never use it. Leave it unset unless you are reading a pre-boring store.
 
 **Environment Flags:**
 
@@ -562,31 +577,36 @@ LMDB environments are thread-safe. You can share a single store across all threa
 - Read transactions provide MVCC isolation
 - Don't pass cursors between threads
 
-### Custom Type Handlers
+### Custom types
 
-For custom types (e.g., datahike's Datom), register type handlers:
+Values are encoded with [boring](https://github.com/replikativ/boring) (CBOR).
+To teach the store a custom type, build a boring **tag-registry** and pass it as
+`:registry`. A registry is an immutable value; each `register-tag` returns a new
+one. A handler is a CBOR tag number plus a write-fn (value → something encodable)
+and a read-fn (decoded content → value):
 
 ```clojure
-(require '[konserve-lmdb.buffer :as buf])
+(require '[boring.core :as boring])
 
-;; Create a handler for your type
-(def my-handler
-  (reify buf/ITypeHandler
-    (type-tag [_] 0x20)           ; Tags 0x10-0xFF for custom types
-    (type-class [_] MyRecord)
-    (encode-type [_ buf value encode-fn]
-      ;; Write fields to buf
-      (.putLong buf (:id value))
-      (encode-fn buf (:data value)))  ; Recursive encoding
-    (decode-type [_ buf decode-fn]
-      ;; Read fields from buf
-      (->MyRecord (.getLong buf)
-                  (decode-fn buf)))))
+(def registry
+  (-> (boring/tag-registry)
+      ;; tag, class, write-fn, read-fn
+      (boring/register-tag 40001 java.net.URI str #(java.net.URI. %))))
 
-;; Create registry and pass to store
-(def registry (buf/create-handler-registry [my-handler] {}))
-(def store (lmdb/connect-store "/tmp/store" :type-handlers registry))
+(def store (lmdb/connect-store "/tmp/store" :registry registry))
 ```
+
+Records need no write-side registration (a record encodes under its own type
+name); register a constructor with `boring/register-record` only so the reader
+can rebuild it. See boring's `register-tag` / `register-record` docstrings for
+the full API, and `konserve-lmdb.pss/boring-registry` for a worked example that
+folds persistent-sorted-set (and datahike) handlers into one registry.
+
+> **Legacy (v1 only).** Pre-boring stores used a `konserve-lmdb.buffer`
+> `ITypeHandler` registry passed as `:type-handlers`. New writes never use it;
+> it is consulted only to *decode* old buffer-encoded blobs. If you are reading
+> a store created before the boring format, pass that registry as
+> `:type-handlers` — otherwise ignore it.
 
 ## Performance
 

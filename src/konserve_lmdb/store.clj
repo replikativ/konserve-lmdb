@@ -1286,7 +1286,8 @@
 (defn connect-store
   "Connect to an LMDB store implementing konserve protocols directly.
 
-   This bypasses DefaultStore and Fressian - uses buffer encoder directly.
+   This bypasses konserve's DefaultStore: values are encoded directly with
+   boring (CBOR), the store's default format.
 
    LMDB provides native transaction support, so this store is always lock-free:
    - Read operations use MVCC (multiple concurrent readers)
@@ -1304,18 +1305,23 @@
               n/MDB_NOSYNC - Don't fsync after commit (faster but less durable)
               n/MDB_WRITEMAP - Use writeable mmap (faster but less crash-safe)
               n/MDB_NOTLS - Disable thread-local storage for multi-threaded apps
-     :type-handlers - TypeHandlerRegistry for custom type serialization.
-                      Use buf/create-handler-registry to create one with
-                      handlers that close over decode context (e.g., PSS settings).
+     :registry - a boring tag-registry for custom types. Governs how values are
+                 encoded and decoded; build one with boring.core/register-tag
+                 (see konserve-lmdb.pss/boring-registry for a worked example).
+     :type-handlers - LEGACY. A konserve-lmdb.buffer registry, consulted only to
+                      DECODE old v1 (buffer-encoded) blobs that carried custom
+                      types. New writes never use it; leave unset unless reading
+                      a pre-boring store.
 
    Example:
      (def store (connect-store \"/tmp/my-store\"))
      (k/assoc store :foo {:bar 42} {:sync? true})
      (k/get store :foo nil {:sync? true})
 
-     ;; With custom type handlers:
-     (def handlers (buf/create-handler-registry [my-handler] {:settings my-settings}))
-     (def store (connect-store \"/tmp/my-store\" :type-handlers handlers))
+     ;; With a custom type registered in boring:
+     (def registry (-> (boring/tag-registry)
+                       (boring/register-tag 40001 java.net.URI str #(java.net.URI. %))))
+     (def store (connect-store \"/tmp/my-store\" :registry registry))
 
      ;; With NORDAHEAD flag for large datasets:
      (def store (connect-store \"/tmp/big-store\" :flags n/MDB_NORDAHEAD))"
