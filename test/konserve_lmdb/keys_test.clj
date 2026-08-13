@@ -242,10 +242,33 @@
 (deftest rejects-unorderable
   (testing "NaN has no position"
     (is (thrown? clojure.lang.ExceptionInfo (kk/encode Double/NaN))))
-  (testing "unsupported types fail loudly rather than encode wrongly"
-    (doseq [x [{:a 1} #{1 2} (java.util.Date.) 1/3]]
+  (testing "still-unorderable types fail loudly rather than encode wrongly"
+    (doseq [x [{:a 1} #{1 2} 1/3 \x (biginteger 5)]]
       (is (thrown? clojure.lang.ExceptionInfo (kk/encode x))
           (str (pr-str x) " should be refused")))))
+
+(deftest date-and-instant-are-time-ordered
+  (testing "round-trip, with nanosecond precision kept on Instant"
+    (let [d (java.util.Date. 1786598864206)
+          i (java.time.Instant/ofEpochSecond 1786598864 500000000)]
+      (is (= d (kk/decode (kk/encode d))))
+      (is (= i (kk/decode (kk/encode i))))
+      (is (= 500000000 (.getNano ^java.time.Instant (kk/decode (kk/encode i)))))))
+  (testing "byte order equals time order, including pre-1970 and sub-second"
+    (let [ubcmp (fn [^bytes a ^bytes b]
+                  (let [n (min (alength a) (alength b))]
+                    (loop [k 0]
+                      (if (< k n)
+                        (let [c (- (bit-and (aget a k) 0xff) (bit-and (aget b k) 0xff))]
+                          (if (zero? c) (recur (inc k)) c))
+                        (- (alength a) (alength b))))))
+          dates (map #(java.util.Date. (long %)) [-1000000000000 -1 0 1 1000 9999999999999])
+          insts (map #(java.time.Instant/ofEpochSecond (long (first %)) (long (second %)))
+                     [[-100 0] [-1 999999999] [0 0] [0 1] [1 0] [1786598864 5]])
+          by-bytes #(map vec (sort ubcmp (map kk/encode %)))
+          by-value #(map vec (map kk/encode (sort %)))]
+      (is (= (by-bytes dates) (by-value dates)) "dates sort by time")
+      (is (= (by-bytes insts) (by-value insts)) "instants sort by time"))))
 
 (deftest rejects-corrupt
   (is (thrown? clojure.lang.ExceptionInfo (kk/decode (byte-array [0x7F]))))
@@ -260,10 +283,10 @@
             the decoder, so pin the table here: this is the test that fails if
             a tag is ever renumbered and the decoder's `case` is not updated
             with it."
-    (is (= [0x21 0x22 0x23 0x24 0x25 0x26 0x27 0x28 0x29 0x2A]
+    (is (= [0x21 0x22 0x23 0x24 0x25 0x26 0x27 0x28 0x29 0x2A 0x2B 0x2C]
            [kk/tag-nil kk/tag-false kk/tag-true kk/tag-long kk/tag-double
             kk/tag-string kk/tag-keyword kk/tag-symbol kk/tag-uuid
-            kk/tag-vector])
+            kk/tag-vector kk/tag-date kk/tag-instant])
         "contiguous from 0x21, which is also what makes the dispatch a
          tableswitch rather than a chain of comparisons")))
 

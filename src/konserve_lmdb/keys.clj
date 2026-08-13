@@ -46,10 +46,15 @@
      is `String.compareTo`, i.e. UTF-16 code-unit order, and the two disagree on
      supplementary characters: U+10000 sorts after U+E000 by codepoint and
      before it by compareTo. Codepoint order is the one this encoding provides.
+   * Date and Instant order by time WITHIN their own tag, but -- like long vs
+     double -- they are type-segregated: a Date and an Instant at the same moment
+     do not sort together. Instant keeps nanosecond precision (seconds + nanos);
+     Date keeps only millis (a java.sql.Timestamp key truncates to millis).
    * NaN has no meaningful position and is rejected rather than given one."
   (:import [java.io ByteArrayOutputStream]
            [java.nio.charset StandardCharsets]
-           [java.util UUID]))
+           [java.util UUID Date]
+           [java.time Instant]))
 
 (set! *warn-on-reflection* true)
 
@@ -69,6 +74,8 @@
 (def ^:const tag-symbol  0x28)
 (def ^:const tag-uuid    0x29)
 (def ^:const tag-vector  0x2A)
+(def ^:const tag-date    0x2B)   ; java.util.Date  (epoch millis)
+(def ^:const tag-instant 0x2C)   ; java.time.Instant (epoch seconds + nanos)
 
 ;;; Encoding
 
@@ -78,6 +85,13 @@
   [^ByteArrayOutputStream out ^long x]
   (dotimes [i 8]
     (.write out (int (bit-and (unsigned-bit-shift-right x (* 8 (- 7 i))) 0xff)))))
+
+(defn- write-u32!
+  "Write `x` (a non-negative int) as 4 big-endian bytes. Used for Instant nanos,
+   which are 0..999999999, so unsigned byte order already matches value order."
+  [^ByteArrayOutputStream out ^long x]
+  (dotimes [i 4]
+    (.write out (int (bit-and (unsigned-bit-shift-right x (* 8 (- 3 i))) 0xff)))))
 
 (defn- write-escaped!
   "UTF-8 with 0x00 escaped as 0x00 0xFF, then a 0x00 terminator.
@@ -145,12 +159,26 @@
         (write-u64! out (ordered-long (.getMostSignificantBits ^UUID x)))
         (write-u64! out (ordered-long (.getLeastSignificantBits ^UUID x))))
 
+    ;; Instant before Date: java.sql.Timestamp is a Date subclass, but an Instant
+    ;; is not, so this order is only about which of the two we test first; a
+    ;; Timestamp still lands in the Date branch (millis, sub-milli truncated).
+    (instance? Instant x)
+    (do (.write out tag-instant)
+        (write-u64! out (ordered-long (.getEpochSecond ^Instant x)))  ; signed: pre-1970 sorts first
+        (write-u32! out (long (.getNano ^Instant x))))                ; 0..1e9, positive
+
+    (instance? Date x)
+    (do (.write out tag-date) (write-u64! out (ordered-long (.getTime ^Date x))))
+
     (sequential? x) (encode-seq! out x)
 
     :else
     (throw (ex-info (str "Cannot order-encode a key of type " (type x)
                          ". Supported: nil, boolean, integer, double, string, "
-                         "keyword, symbol, uuid, and sequences of those.")
+                         "keyword, symbol, uuid, date, instant, and sequences of "
+                         "those. Maps, sets, ratios and big integers/decimals are "
+                         "not yet orderable here and are rejected rather than given "
+                         "a meaningless order.")
                     {:type :konserve-lmdb/unsupported-key-type :key x}))))
 
 (defn encode
@@ -218,6 +246,14 @@
           (bit-shift-left (long (bit-and (aget bs (+ i 6)) 0xff)) 8)
           (long (bit-and (aget bs (+ i 7)) 0xff))))
 
+(defn- read-u32
+  "Four big-endian bytes as a long (inverse of `write-u32!`)."
+  ^long [^bytes bs ^long i]
+  (bit-or (bit-shift-left (long (bit-and (aget bs i) 0xff)) 24)
+          (bit-shift-left (long (bit-and (aget bs (+ i 1)) 0xff)) 16)
+          (bit-shift-left (long (bit-and (aget bs (+ i 2)) 0xff)) 8)
+          (long (bit-and (aget bs (+ i 3)) 0xff))))
+
 (declare decode-at*)
 
 (defn- decode-seq* [^bytes bs ^long i ^longs pos]
@@ -261,6 +297,11 @@
                (UUID. (ordered-long (read-u64 bs i))
                       (ordered-long (read-u64 bs (+ i 8)))))
       0x2A (decode-seq* bs i pos)                              ; tag-vector
+      0x2B (do (aset pos 0 (+ i 8))                            ; tag-date
+               (Date. (ordered-long (read-u64 bs i))))
+      0x2C (do (aset pos 0 (+ i 12))                           ; tag-instant
+               (Instant/ofEpochSecond (ordered-long (read-u64 bs i))
+                                      (read-u32 bs (+ i 8))))
       (throw (ex-info (str "Unknown key tag 0x" (Integer/toHexString (int tag)))
                       {:type :konserve-lmdb/bad-key :tag tag})))))
 
