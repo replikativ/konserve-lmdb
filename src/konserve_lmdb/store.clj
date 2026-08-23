@@ -7,6 +7,7 @@
    - key (UTF-8 bytes) → {:meta {...} :value ...} (buffer encoded)"
   (:refer-clojure :exclude [get])
   (:require [konserve.protocols :as p :refer [PLockFreeStore PAssocSerializers]]
+            [konserve.impl.defaults :as kd]
             [konserve.utils :refer [async+sync *default-sync-translation*]]
             [konserve.store :as store]
             [konserve-lmdb.native :as n]
@@ -877,8 +878,70 @@
 
 ;;; Store record
 
+(defn- check-expected-revision!
+  "Reject the write unless the stored revision is the one the caller expects.
+
+   Called INSIDE the write transaction, which is what makes this a genuine
+   compare-and-set rather than a check that a concurrent writer can slip past:
+   LMDB serialises write transactions across every process using the environment,
+   so the comparison and the put are one step at `:machine` reach.
+
+   `old-meta` is nil when the key does not exist, which is what
+   `konserve.core/absent` requires."
+  [key expected-revision old-meta]
+  (let [actual (:revision old-meta)]
+    (cond
+      (= kd/absent expected-revision)
+      (when (some? old-meta)
+        (throw (ex-info "Conditional write rejected: the key already exists."
+                        {:type :konserve/revision-mismatch
+                         :key key :expected expected-revision :actual actual})))
+
+      (nil? old-meta)
+      (throw (ex-info "Conditional write rejected: the key does not exist."
+                      {:type :konserve/revision-mismatch
+                       :key key :expected expected-revision :actual nil}))
+
+      (nil? actual)
+      (throw (ex-info (str "This key has no revision: it was written before konserve recorded "
+                           "them, so there is nothing to fence against. Write it once "
+                           "unconditionally to mint one.")
+                      {:type :konserve/revision-unavailable :key key}))
+
+      (not= actual expected-revision)
+      (throw (ex-info "Conditional write rejected: the stored revision is not the one this value was derived from."
+                      {:type :konserve/revision-mismatch
+                       :key key :expected expected-revision :actual actual})))))
+
 (defrecord LMDBStore [env ^String path locks write-hooks type-handlers
                       registry index index-min navigable? key-format versioned?]
+  ;; LMDB evaluates the comparison: `check-expected-revision!` runs INSIDE the
+  ;; write transaction, and LMDB serialises those across every process using the
+  ;; environment. konserve adds no mechanism of its own — no sidecar, no lock.
+  ;; Declared rather than inferred from the domain, since a store can fence itself
+  ;; without reaching across machines, which is exactly this case.
+  p/PSelfConditionalWrite
+
+  p/PConditionalWrite
+  ;; `:machine`, not `:global` and not `:process`. The environment is opened with
+  ;; MDB_NOTLS and WITHOUT MDB_NOLOCK, so LMDB's lock table is live and its single
+  ;; writer is serialised across processes on this host — but a memory-mapped file
+  ;; reaches no further than the host, and LMDB is explicitly unsafe on a network
+  ;; filesystem.
+  (-conditional-write-domain [_] :machine)
+  (-revision [this key opts]
+    (async+sync (:sync? opts) *default-sync-translation*
+                (go-try-
+                 (if-let [vb (current-value-bytes this key)]
+                   (let [m (:meta (store-decode this vb))]
+                     (if-let [r (:revision m)]
+                       r
+                       (throw (ex-info (str "This key has no revision: it was written before "
+                                            "konserve recorded them, so there is nothing to fence "
+                                            "against. Write it once unconditionally to mint one.")
+                                       {:type :konserve/revision-unavailable :key key}))))
+                   kd/absent))))
+
   p/PEDNKeyValueStore
   (-exists? [this key opts]
     (async+sync (:sync? opts) *default-sync-translation*
@@ -914,10 +977,17 @@
                                               "not konserve API (k/assoc). Use store/get to "
                                               "read it, or re-write with k/assoc.")
                                          {:key key})))
-                       (if (seq path)
-                         (get-in value path not-found)
-                         (if (nil? value) not-found value)))
-                     not-found)))))
+                       (let [v (if (seq path)
+                                 (get-in value path not-found)
+                                 (if (nil? value) not-found value))]
+                         (if (:with-revision? opts)
+                           ;; One call for the value AND the token its successor
+                           ;; will fence on. Two reads could straddle another
+                           ;; writer's commit and pair a value with a revision that
+                           ;; never belonged to it.
+                           [v (:revision (:meta (store-decode this (current-value-bytes this key))))]
+                           v)))
+                     (if (:with-revision? opts) [not-found kd/absent] not-found))))))
 
   (-assoc-in [this key-vec meta-up-fn val opts]
     ;; Uses write transaction for atomic read-modify-write
@@ -937,6 +1007,8 @@
                            old-value (:value old-data)
                            ;; meta-up-fn is (partial meta-update key :edn) which takes [old]
                            new-meta (if meta-up-fn (meta-up-fn old-meta) old-meta)
+                           _ (when-let [er (:expected-revision opts)]
+                               (check-expected-revision! key er old-meta))
                            new-value (if (seq path)
                                        (assoc-in old-value path val)
                                        val)
@@ -949,7 +1021,13 @@
                                        (kk/versioned-key key (next-sequence! txn))
                                        key-bytes)
                                      blob)
-                       [old-value new-value]))))))
+                       ;; `:with-revision?` reports the revision this write PRODUCED,
+                       ;; so a caller can chain a fenced write without a re-read. This
+                       ;; store bypasses konserve's default backing, so the shape is
+                       ;; its own to provide.
+                       (if (:with-revision? opts)
+                         [[old-value new-value] (:revision new-meta)]
+                         [old-value new-value])))))))
 
   (-update-in [this key-vec meta-up-fn up-fn opts]
     ;; Uses write transaction for atomic read-modify-write
@@ -967,6 +1045,12 @@
                                       (n/get-decode-in-txn txn key-bytes decode-fn))
                            old-meta (:meta old-data)
                            old-value (:value old-data)
+                           ;; BEFORE `up-fn` runs. konserve promises that a rejected
+                           ;; update does not call the caller's function at all, and
+                           ;; checking after it has already run breaks that however
+                           ;; correct the rejection is — the contract catches it.
+                           _ (when-let [er (:expected-revision opts)]
+                               (check-expected-revision! key er old-meta))
                            target-val (if (seq path)
                                         (get-in old-value path)
                                         old-value)
@@ -985,7 +1069,9 @@
                                        (kk/versioned-key key (next-sequence! txn))
                                        key-bytes)
                                      blob)
-                       [old-value new-value]))))))
+                       (if (:with-revision? opts)
+                         [[old-value new-value] (:revision new-meta)]
+                         [old-value new-value])))))))
 
   (-dissoc [_ key opts]
     (async+sync (:sync? opts) *default-sync-translation*

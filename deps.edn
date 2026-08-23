@@ -4,7 +4,7 @@
         ;; 0.9.372 is where `:meta-all` landed -- the whole-batch annotation this
         ;; store reads to skip the old-metadata read on immutable batches, plus
         ;; the disjoint-keys guard that makes a misbuilt per-key map raise.
-        org.replikativ/konserve {:mvn/version "0.9.372"}
+        org.replikativ/konserve {:mvn/version "0.9.376"}
         ;; PINNED AHEAD of what konserve pulls in: 0.1.14 is the release where
         ;; `decode` accepts a ByteSource, which is what lets this store read
         ;; LMDB's mapping without copying. konserve 0.9.369 still pins 0.1.13.
