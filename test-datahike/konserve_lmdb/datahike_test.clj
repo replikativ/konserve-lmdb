@@ -2,18 +2,18 @@
   "Exercises the experimental document secondary index against datahike.
   Run with the :datahike alias."
   (:require [clojure.test :refer [deftest is testing]]
+            [clojure.core.async :as async]
             [datahike.api :as d]
             [datahike.index.secondary :as sec]
             [datahike.index.entity-set :as es]
             [datahike.datom :as dd]
             [konserve-lmdb.datahike :as kd]
-            [konserve-lmdb.store :as s]
-            [konserve-lmdb.fork :as fork]
-            [clojure.java.shell :as shell]
             [clojure.java.io :as cio]
-            [boring.core :as boring])
+            [boring.core :as boring]
+            [hasch.core :as hasch])
   (:import [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.file.attribute FileAttribute]
+           [java.util Arrays]))
 
 (defn- tmp ^String [] (.toString (Files/createTempDirectory "klmdb-dh" (make-array FileAttribute 0))))
 
@@ -90,11 +90,20 @@
   (with-conn [[:name]]
     (fn [conn _base]
       (let [doc {:name "Ada" :address {:city "Berlin"} :tags ["x" "y"]}
-            eid (put-doc! conn doc)
+            input (kd/encode-doc doc)
+            eid (get-in (d/transact conn [{:db/id -1 :doc/data input}])
+                        [:tempids -1])
             idx (get-in @conn [:secondary-indices :idx/docs])
-            bytes (sec/-sec-value idx :doc/data eid)]
+            bytes (sec/-sec-value idx :doc/data eid)
+            primary-hash (d/q '[:find ?v . :in $ ?e
+                                :where [?e :doc/data ?v]] @conn eid)]
         (is (bytes? bytes))
-        (is (= doc (boring/decode bytes)) "the full document is recoverable for backup")))))
+        (is (= doc (boring/decode bytes)) "the full document is recoverable for backup")
+        (is (Arrays/equals input bytes)
+            "secondary-only backup preserves the exact deterministic Boring bytes")
+        (is (= (str (hasch/uuid input)) (str (hasch/uuid bytes))
+               (str primary-hash))
+            "the restored bytes reproduce the exact primary content hash")))))
 
 (deftest join-guided-by-bitmap
   (with-conn [[:address :city]]
@@ -180,71 +189,194 @@
                                               :group [:city] :agg [[:count :city] [:sum :age]]})]
             (is (= [{:city "Berlin" :count 2 :sum 80.0}] rows))))))))
 
-;; ---- durability + branching, at the index level ----
+;; ---- immutable generation lifecycle ---------------------------------------
 
-(deftest durable-flush-and-restore
+(defn- eids [idx city]
+  (set (es/entity-bitset-seq (sec/-search idx {:path [:city] :eq city} nil))))
+
+(defn- freeze-with [idx reports]
+  (let [transient-index (sec/-as-transient idx)]
+    (doseq [report reports]
+      (sec/-transact! transient-index report))
+    (sec/-persistent! transient-index)))
+
+(defn- add-report [eid city]
+  {:datom (dd/datom eid :doc/data (kd/encode-doc {:city city})) :added? true})
+
+(defn- prepare! [idx]
+  (async/<!! (sec/-sec-prepare idx {:attempt-id (random-uuid)})))
+
+(defn- release! [preparation status]
+  (async/<!! (sec/-sec-release preparation {:status status})))
+
+(defn- unsafe-gc! [base generation-ids]
+  ((ns-resolve 'konserve-lmdb.datahike 'sweep-generations-unsafe!)
+   base generation-ids))
+
+(defn- failure-data [f]
+  (try
+    (f)
+    nil
+    (catch clojure.lang.ExceptionInfo failure
+      (ex-data failure))))
+
+(deftest exact-restore-and-divergent-generations
   (let [base (tmp)
-        idx  (sec/create-index kd/index-type
-                               {:attrs #{:doc/data} :path base :index-paths [[:city]]} nil)]
-    (sec/-transact idx {:datom (dd/datom 1 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
-    (sec/-transact idx {:datom (dd/datom 2 :doc/data (kd/encode-doc {:city "Oslo"})) :added? true})
-    (let [km (sec/-sec-flush idx nil :db)]
-      (is (= kd/index-type (:type km)))
-      (.close ^java.io.Closeable idx)
-      (let [skeleton (sec/create-index kd/index-type {:attrs #{:doc/data} :path base :branch "db"} nil)
-            restored (sec/-sec-restore skeleton nil km)]
-        (is (= #{1} (set (es/entity-bitset-seq (sec/-search restored {:path [:city] :eq "Berlin"} nil)))))
-        (.close ^java.io.Closeable restored)))))
-
-;; ---- ZFS O(1) branch fast-path (environment-gated: SKIPs without the sandbox) ----
-
-(def ^:private zfs-helper
-  (or (System/getenv "KLMDB_FORK_HELPER")
-      (.getAbsolutePath (cio/file "../konserve-lmdb/bench/klmdb-zfs-mount.sh"))))
-
-(defn- zfs-available? []
-  (and (.exists (cio/file zfs-helper))
-       (zero? (:exit (shell/sh "zfs" "list" "-H" "rpool/klmdb-lab")))
-       (let [{:keys [err]} (shell/sh "sudo" "-n" zfs-helper)]
-         (not (re-find #"(?i)password|a terminal is required" (str err))))))
-
-(deftest ^:integration zfs-fork-branch-is-o1-and-isolated
-  (if-not (zfs-available?)
-    (println "konserve-lmdb.datahike-test: ZFS sandbox/helper absent -- SKIPPING zfs-fork-branch")
-    (let [fork-cfg {:pool "rpool" :prefix "klmdb-lab" :mount-base "/klmdb-lab"
-                    :mount {:helper zfs-helper}}
-          backend  (fork/zfs-backend fork-cfg)
-          b1 (str "t" (subs (str (random-uuid)) 0 8))
-          b2 (str "t" (subs (str (random-uuid)) 0 8))]
-      (try
-        (let [idx (sec/create-index kd/index-type
-                                    {:attrs #{:doc/data} :fork fork-cfg :branch b1
-                                     :index-paths [[:city]]} nil)]
-          (sec/-transact idx {:datom (dd/datom 1 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
-          (let [branched (sec/-sec-branch idx nil b1 b2)]     ; O(1) zfs clone
-            (is (= #{1} (set (es/entity-bitset-seq (sec/-search branched {:path [:city] :eq "Berlin"} nil))))
-                "the clone sees the parent's data")
-            (sec/-transact branched {:datom (dd/datom 9 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
-            (is (= #{1 9} (set (es/entity-bitset-seq (sec/-search branched {:path [:city] :eq "Berlin"} nil)))))
-            (.close ^java.io.Closeable branched)
-            (is (= #{1} (set (es/entity-bitset-seq (sec/-search idx {:path [:city] :eq "Berlin"} nil))))
-                "the parent is isolated from the clone's later write")
-            (.close ^java.io.Closeable idx)))
-        (finally
-          (doseq [b [b2 b1]] (try (fork/destroy! backend b) (catch Exception _))))))))
-
-(deftest branch-is-isolated
-  (let [base (tmp)
-        idx  (sec/create-index kd/index-type {:attrs #{:doc/data} :path base :index-paths [[:city]]} nil)]
-    (sec/-transact idx {:datom (dd/datom 1 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
-    (let [branched (sec/-sec-branch idx nil :db :feature)]
-      (is (= #{1} (set (es/entity-bitset-seq (sec/-search branched {:path [:city] :eq "Berlin"} nil))))
-          "branch sees the parent's data")
-      (sec/-transact branched {:datom (dd/datom 9 :doc/data (kd/encode-doc {:city "Berlin"})) :added? true})
-      (.close ^java.io.Closeable branched)
-      (let [src (s/connect-store (str base "/db") :navigable? true)]
+        skeleton (sec/create-index kd/index-type
+                                   {:attrs #{:doc/data} :path base :index-paths [[:city]]} nil)
+        parent (freeze-with skeleton [(add-report 1 "Berlin")])
+        parent-preparation (prepare! parent)]
+    (release! parent-preparation :committed)
+    (let [left (freeze-with parent [(add-report 2 "Oslo")])
+          right (freeze-with parent [(add-report 3 "Paris")])
+          left-preparation (prepare! left)
+          right-preparation (prepare! right)]
+      (release! left-preparation :committed)
+      (release! right-preparation :committed)
+      (let [left-key (sec/-sec-generation-key-map left)
+            right-key (sec/-sec-generation-key-map right)
+            restored-left (sec/-sec-restore skeleton nil left-key)]
         (try
-          (is (empty? (filter (fn [k] (= 9 (nth k 3)))
-                              (s/scan-keys src {:prefix [:idx [:city] "Berlin"]})))
-              "source branch never saw the fork's later write")
-          (finally (s/release-store src)))))))
+          (is (not= (:generation-id left-key) (:generation-id right-key)))
+          (is (= #{1} (eids parent "Berlin")) "the rooted predecessor never changes")
+          (is (= #{2} (eids left "Oslo")))
+          (is (empty? (eids left "Paris")))
+          (is (= #{3} (eids right "Paris")))
+          (is (= #{1} (eids restored-left "Berlin")))
+          (is (= #{2} (eids restored-left "Oslo")) "restore opens exactly the named generation")
+          (is (kd/verify-generation! left-key))
+          (.close ^java.io.Closeable restored-left)
+          (is (= #{2} (eids left "Oslo"))
+              "closing a second exact restore retains the shared generation mmap")
+          (finally
+            (.close ^java.io.Closeable restored-left)
+            (.close ^java.io.Closeable right)
+            (.close ^java.io.Closeable left)
+            (.close ^java.io.Closeable parent)))))))
+
+(deftest aborted-preparation-is-private-and-release-is-idempotent
+  (let [base (tmp)
+        skeleton (sec/create-index kd/index-type
+                                   {:attrs #{:doc/data} :path base :index-paths [[:city]]} nil)
+        candidate (freeze-with skeleton [(add-report 1 "Berlin")])
+        preparation (prepare! candidate)
+        key-map (sec/-sec-generation-key-map candidate)
+        generation-dir (cio/file (:path key-map) "generations" (:generation-id key-map))]
+    (is (.isDirectory generation-dir))
+    (release! preparation :aborted)
+    (release! preparation :aborted)
+    (is (not (.exists generation-dir)) "a failed primary commit never publishes the candidate")
+    (is (thrown? clojure.lang.ExceptionInfo (kd/verify-generation! key-map)))
+    (.close ^java.io.Closeable candidate)))
+
+(deftest no-op-preparation-does-not-own-the-rooted-predecessor
+  (let [base (tmp)
+        skeleton (sec/create-index kd/index-type
+                                   {:attrs #{:doc/data} :path base :index-paths [[:city]]} nil)
+        predecessor (freeze-with skeleton [(add-report 1 "Berlin")])
+        first-preparation (prepare! predecessor)]
+    (release! first-preparation :committed)
+    (try
+      (doseq [outcome [:aborted :unknown]]
+        (let [preparation (prepare! predecessor)
+              prepared (sec/-sec-generation-index preparation)]
+          (is (not (identical? predecessor prepared))
+              "a no-op DB transition owns a distinct logical mmap lease")
+          (release! preparation outcome)
+          (is (= #{1} (eids predecessor "Berlin"))
+              (str outcome " cleanup cannot close the predecessor DB"))))
+      (finally
+        (.close ^java.io.Closeable predecessor)))))
+
+(deftest failed-datahike-transaction-does-not-create-a-generation
+  (with-conn [[:city]]
+    (fn [conn base]
+      (let [eid (put-doc! conn {:city "Berlin"})
+            generations (cio/file base "generations")
+            before (count (or (seq (.listFiles generations)) []))]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (d/transact conn [[:db/add eid :doc/data
+                                        (kd/encode-doc {:city "Oslo"})]
+                                       [:db/add -1 :doc/data :not-bytes]])))
+        (is (= before (count (or (seq (.listFiles generations)) [])))
+            "validation failure occurs before the buffered delta is sealed")
+        (is (= #{eid}
+               (set (d/q '[:find [?e ...] :where
+                           [(konserve-lmdb.datahike/doc= :idx/docs [:city] "Berlin") [[?e]]]]
+                         @conn))))
+        (is (empty? (d/q '[:find [?e ...] :where
+                           [(konserve-lmdb.datahike/doc= :idx/docs [:city] "Oslo") [[?e]]]]
+                         @conn)))))))
+
+(deftest generation-gc-fails-closed-and-preserves-authoritative-roots
+  (let [base (tmp)
+        skeleton (sec/create-index kd/index-type
+                                   {:attrs #{:doc/data} :path base :index-paths [[:city]]} nil)
+        first-index (freeze-with skeleton [(add-report 1 "Berlin")])
+        first-preparation (prepare! first-index)]
+    (release! first-preparation :committed)
+    (let [second-index (freeze-with first-index [(add-report 2 "Oslo")])
+          second-preparation (prepare! second-index)
+          first-id (:generation-id (sec/-sec-generation-key-map first-index))
+          second-key (sec/-sec-generation-key-map second-index)
+          second-id (:generation-id second-key)]
+      (is (= :konserve-lmdb.datahike/gc-coordinator-required
+             (:type (failure-data #(kd/gc-generations! base #{first-id}))))
+          "a caller-supplied set is not accepted as an authoritative root snapshot")
+      (is (= :konserve-lmdb.datahike/gc-in-flight
+             (:type (failure-data #(unsafe-gc! base #{first-id}))))
+          "Konserve's canonical per-store guard has its own exact refusal reason")
+      (release! second-preparation :unknown)
+      (let [restored-second (sec/-sec-restore skeleton nil second-key)]
+        (try
+          (is (= :konserve-lmdb.datahike/gc-generation-open
+                 (:type (failure-data #(unsafe-gc! base #{first-id}))))
+              "an open unrooted mmap is refused independently after the guard clears")
+          (finally
+            (.close ^java.io.Closeable restored-second))))
+      (is (= {:retained #{first-id} :deleted #{second-id}}
+             (unsafe-gc! base #{first-id})))
+      (is (kd/verify-generation! (sec/-sec-generation-key-map first-index)))
+      (is (not (.exists (cio/file base "generations" second-id))))
+      (.close ^java.io.Closeable second-index)
+      (.close ^java.io.Closeable first-index))))
+
+(deftest generation-gc-refuses-ambiguous-traversal
+  (let [base (tmp)
+        skeleton (sec/create-index kd/index-type
+                                   {:attrs #{:doc/data} :path base :index-paths [[:city]]} nil)
+        index (freeze-with skeleton [(add-report 1 "Berlin")])
+        preparation (prepare! index)
+        generation-id (:generation-id (sec/-sec-generation-key-map index))]
+    (release! preparation :committed)
+    (let [unexpected (cio/file base "generations" "not-a-generation")]
+      (is (.createNewFile unexpected))
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (unsafe-gc! base #{generation-id})))
+      (is (kd/verify-generation! (sec/-sec-generation-key-map index))
+          "traversal failure occurs before any deletion"))
+    (.close ^java.io.Closeable index)))
+
+(deftest atomic-generation-move-forces-both-parent-directories
+  (let [base (cio/file (tmp))
+        workspace (cio/file base (str ".preparing-" (random-uuid)))
+        destination-parent (cio/file base "generations")
+        generation (cio/file destination-parent (str (random-uuid)))
+        observations (atom [])
+        force-var (ns-resolve 'konserve-lmdb.datahike
+                              '*force-generation-directory!*)]
+    (is (.mkdirs workspace))
+    (with-bindings {force-var
+                    (fn [directory]
+                      (swap! observations conj
+                             [(.getCanonicalPath ^java.io.File directory)
+                              (.exists workspace)
+                              (.exists generation)]))}
+      ((ns-resolve 'konserve-lmdb.datahike 'move-workspace!)
+       workspace generation))
+    (is (= [[(.getCanonicalPath workspace) true false]
+            [(.getCanonicalPath base) true false]
+            [(.getCanonicalPath destination-parent) false true]
+            [(.getCanonicalPath base) false true]]
+           @observations)
+        "the LMDB base and parent are durable before rename, then both rename parents are forced")))
