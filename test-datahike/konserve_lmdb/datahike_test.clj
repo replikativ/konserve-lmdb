@@ -220,6 +220,41 @@
     (catch clojure.lang.ExceptionInfo failure
       (ex-data failure))))
 
+(deftest legacy-mutable-root-fails-closed
+  (let [base (tmp)
+        skeleton (sec/create-index kd/index-type
+                                   {:attrs #{:doc/data}
+                                    :path base
+                                    :index-paths [[:city]]}
+                                   nil)
+        legacy-key-map {:type kd/index-type
+                        :path base
+                        :branch "db"
+                        :attrs #{:doc/data}
+                        :index-paths [[:city]]}
+        data (failure-data #(sec/-sec-restore skeleton nil legacy-key-map))]
+    (is (= :invalid-secondary-generation-key-map (:type data)))
+    (is (not (.exists (cio/file base "generations")))
+        "refusing the mutable root does not create or relabel a generation")))
+
+(deftest durable-adapter-registers-external-gc-root
+  (let [generation-id (random-uuid)
+        base (.getCanonicalPath (cio/file (tmp)))
+        key-map {:type kd/index-type
+                 :format-version 1
+                 :storage-owner :external
+                 :generation-strategy :full-lmdb-compact-copy
+                 :path base
+                 :generation-id (str generation-id)
+                 :attrs #{:doc/data}
+                 :index-paths [[:city]]}]
+    (is (= #{} (sec/mark-from-key-map key-map nil))
+        "an external generation marks nothing in Datahike's primary store")
+    (is (= {:secondary-type kd/index-type
+            :external-store-id base
+            :generation-id generation-id}
+           (sec/external-root-from-key-map key-map)))))
+
 (deftest exact-restore-and-divergent-generations
   (let [base (tmp)
         skeleton (sec/create-index kd/index-type

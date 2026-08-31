@@ -34,7 +34,7 @@
   :datahike {:extra-paths ["test" "src-datahike" "test-datahike"]
              :extra-deps {org.replikativ/datahike
                           {:git/url "https://github.com/replikativ/datahike.git"
-                           :git/sha "c8c448a80762aa8e9150f4c4162bd6b60c5ecf00"}
+                           :git/sha "04e0d5b3054a02f818088eb456f7875e5cde0492"}
                           nrepl/nrepl {:mvn/version "1.3.0"}
                           cider/cider-nrepl {:mvn/version "0.50.2"}}
              :override-deps {org.replikativ/boring {:mvn/version "0.1.21"}}

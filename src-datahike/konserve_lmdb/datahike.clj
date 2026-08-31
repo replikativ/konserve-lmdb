@@ -507,10 +507,7 @@
                        :expected expected :actual actual})))
     actual))
 
-(defn verify-generation!
-  "Verify that `key-map` names one existing immutable document generation.
-  Opens it read-only and checks its embedded identity and query configuration."
-  [key-map]
+(defn- validate-generation-key-map [key-map]
   (sec/validate-generation-key-map key-map)
   (when-not (= index-type (:type key-map))
     (throw (ex-info "Key-map is not a konserve-lmdb document generation."
@@ -525,6 +522,13 @@
     (throw (ex-info "Unsupported document-generation format."
                     {:type :konserve-lmdb.datahike/unsupported-generation-format
                      :format-version (:format-version key-map)})))
+  key-map)
+
+(defn verify-generation!
+  "Verify that `key-map` names one existing immutable document generation.
+  Opens it read-only and checks its embedded identity and query configuration."
+  [key-map]
+  (validate-generation-key-map key-map)
   (let [dir (generation-dir (:path key-map) (:generation-id key-map))]
     (when-not (.isDirectory dir)
       (throw (ex-info "Rooted document generation is absent."
@@ -653,9 +657,19 @@
                        :attrs attrs})))
     (->DocIndex nil (canonical-path base) nil attrs index-paths nil (atom false))))
 
-(sec/register-index-type! index-type ->skeleton)
-
-(defmethod sec/mark-from-key-map index-type [_key-map _store] #{})
+(sec/register-index-type!
+ index-type
+ {:create ->skeleton
+  :storage-owner :external
+  :validate-generation validate-generation-key-map
+  ;; Generations live in their own LMDB environments, never in Datahike's
+  ;; primary Konserve store.
+  :mark-generation (fn [_key-map _store] #{})
+  :external-root
+  (fn [key-map]
+    {:secondary-type index-type
+     :external-store-id (:path key-map)
+     :generation-id (uuid! (:generation-id key-map) "rooted")})})
 
 (defn- list-files! [^File dir]
   (if-not (.exists dir)
