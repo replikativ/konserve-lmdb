@@ -17,7 +17,7 @@ echo "Writing compatibility fixture with konserve-lmdb ${release_tag}"
 git clone --quiet --depth 1 --branch "${release_tag}" \
   https://github.com/replikativ/konserve-lmdb.git "${release_root}"
 
-fixture_path="${repo_root}/test/backward_compatibility_test/src"
+fixture_path="${repo_root}/backward-compatibility-test/src"
 old_deps="{:deps {org.replikativ/konserve-lmdb {:local/root \"${release_root}\"}} :paths [\"${fixture_path}\"]}"
 current_deps="{:deps {org.replikativ/konserve-lmdb {:local/root \"${repo_root}\"}} :paths [\"${fixture_path}\"]}"
 

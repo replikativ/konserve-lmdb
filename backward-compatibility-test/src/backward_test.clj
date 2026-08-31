@@ -1,4 +1,5 @@
 (ns backward-test
+  "Cross-release persistence fixture; loaded only by the compatibility script."
   (:require [konserve.core :as konserve]
             [konserve-lmdb.store :as store]))
 
