@@ -838,6 +838,8 @@ The store implements all standard konserve protocols:
 - `PEDNKeyValueStore` - get-in, assoc-in, update-in, dissoc
 - `PBinaryKeyValueStore` - bassoc, bget
 - `PKeyIterable` - keys enumeration
+- `PKeyPage` - bounded key-metadata pages, so `konserve.gc/sweep!` never lists the whole store
+- `PBatchDelete` - non-atomic batch deletion in bounded write transactions (`k/batch-dissoc`, used by `sweep!`)
 - `PMultiKeyEDNValueStore` - multi-get, multi-assoc, multi-dissoc
 - `PLockFreeStore` - indicates MVCC-based concurrency
 

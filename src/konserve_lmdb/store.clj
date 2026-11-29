@@ -876,6 +876,70 @@
        (map last)
        (remove (fn [[_ vb]] (v/tombstone? vb)))))
 
+;;; Key metadata, key pages and batch deletion
+
+(defn- key-meta-reader
+  "`(fn [key-bytes blob])` -> the blob's metadata, for `-keys` and `-key-page`.
+
+   A DAMAGED ROW MUST NAME ITSELF. Every other read path wraps its decode and
+   reports the key -- `-get-in`, `scan`, `project` all do -- and enumeration did
+   not, so a single corrupt blob failed the WHOLE enumeration with a bare
+   byte-offset message. That is konserve's GC path: the store becomes both
+   un-enumerable and un-collectable, and nothing says which row to remove."
+  [store]
+  (let [ctx (nav-ctx store)
+        key-format (:key-format store)]
+    (fn [kb blob]
+      (try (store-decode-meta store blob ctx)
+           (catch Exception e
+             (throw (ex-info
+                     (str "Could not read the metadata at key "
+                          (pr-str (decode-key key-format kb))
+                          ". The blob is damaged or was not "
+                          "written by this store; k/keys "
+                          "cannot enumerate past it.")
+                     {:type :konserve-lmdb/undecodable-value
+                      :key (decode-key key-format kb)} e)))))))
+
+(defn- rows->key-metadata
+  "Transducer from `[key-bytes meta]` rows to the key metadata `k/keys` returns."
+  [key-format]
+  (comp (map (fn [[^bytes kb meta]]
+               {:key (decode-key key-format kb)
+                :type (or (:type meta) :edn)
+                :last-write (:last-write meta)}))
+        ;; Internal append-log entry keys are an implementation
+        ;; detail of the append log, not store contents.
+        (remove #(and (uuid? (:key %))
+                      (= :append-log (:type %))))))
+
+;; A key-page cursor is a raw store key -- the first one the next page may
+;; return -- carried as a string. A string rather than the byte array itself
+;; because it compares by value, which is what konserve's stalled-page check
+;; uses, and because a caller can log or persist it to resume a scan.
+
+(defn- bytes->cursor ^String [^bytes kb]
+  (.encodeToString (java.util.Base64/getUrlEncoder) kb))
+
+(defn- cursor->bytes
+  "The start key a cursor names; nil for the nil cursor that starts a scan."
+  [cursor]
+  (cond
+    (nil? cursor) nil
+    (string? cursor)
+    (try (.decode (java.util.Base64/getUrlDecoder) ^String cursor)
+         (catch IllegalArgumentException e
+           (throw (ex-info "Not a key-page cursor of this store."
+                           {:type :konserve-lmdb/invalid-key-page-cursor :cursor cursor} e))))
+    :else (throw (ex-info "Not a key-page cursor of this store."
+                          {:type :konserve-lmdb/invalid-key-page-cursor :cursor cursor}))))
+
+(def ^:private batch-delete-chunk
+  "Keys per write transaction in `-batch-delete`. LMDB has one writer, so a
+   bounded transaction keeps a large sweep from stalling every other write; the
+   same figure as `v/gc!`'s default batch."
+  1000)
+
 ;;; Store record
 
 (defn- check-expected-revision!
@@ -1237,25 +1301,7 @@
                  ;; do not pin the freelist, and the metadata comes out through
                  ;; `store-decode-meta`, which reads the front of the blob
                  ;; instead of all of it.
-                 (let [ctx (nav-ctx this)
-                       ;; A DAMAGED ROW MUST NAME ITSELF. Every other read path
-                       ;; wraps its decode and reports the key -- `-get-in`,
-                       ;; `scan`, `project` all do -- and this one did not, so a
-                       ;; single corrupt blob failed the WHOLE enumeration with
-                       ;; a bare byte-offset message. That is konserve's GC path:
-                       ;; the store becomes both un-enumerable and
-                       ;; un-collectable, and nothing says which row to remove.
-                       read-meta (fn [kb blob]
-                                   (try (store-decode-meta this blob ctx)
-                                        (catch Exception e
-                                          (throw (ex-info
-                                                  (str "Could not read the metadata at key "
-                                                       (pr-str (decode-key key-format kb))
-                                                       ". The blob is damaged or was not "
-                                                       "written by this store; k/keys "
-                                                       "cannot enumerate past it.")
-                                                  {:type :konserve-lmdb/undecodable-value
-                                                   :key (decode-key key-format kb)} e)))))
+                 (let [read-meta (key-meta-reader this)
                        ;; Bounded rather than filtered: an unbounded scan stops
                        ;; BEFORE the reserved space, so the format marker and
                        ;; the sequence counter are excluded by the bound and not
@@ -1288,16 +1334,149 @@
                               ;; the whole document and the answer is 68 bytes.
                               (scan-entries
                                env (assoc base :row-fn read-meta)))]
-                   (->> rows
-                        (map (fn [[^bytes kb meta]]
-                               {:key (decode-key key-format kb)
-                                :type (or (:type meta) :edn)
-                                :last-write (:last-write meta)}))
-                        ;; Internal append-log entry keys are an implementation
-                        ;; detail of the append log, not store contents.
-                        (remove #(and (uuid? (:key %))
-                                      (= :append-log (:type %))))
-                        vec)))))
+                   (into [] (rows->key-metadata key-format) rows)))))
+
+  p/PKeyPage
+  (-supports-key-pages? [_] true)
+  (-key-page [this cursor opts]
+    ;; One page of what `-keys` returns, in the store's key order. The cursor is
+    ;; the INCLUSIVE start of the next page -- a raw store key, so resuming is a
+    ;; seek rather than a re-scan, whatever was written since. Each page is its
+    ;; own short read transactions, as `-keys` is: pages are not a snapshot.
+    (async+sync (:sync? opts) *default-sync-translation*
+                (go-try-
+                 (let [limit (long (:limit opts 1000))
+                       _ (when-not (pos? limit)
+                           (throw (ex-info "Page limit must be a positive integer."
+                                           {:type :konserve/key-page-invalid-limit :limit limit})))
+                       start (cursor->bytes cursor)
+                       read-meta (key-meta-reader this)]
+                   (if versioned?
+                     ;; A PAGE ENDS ON A GROUP BOUNDARY. All versions of a key
+                     ;; are read together and the next page starts past the
+                     ;; whole group, at its upper bound. Ending a page on the
+                     ;; last ROW instead would let a version appended between
+                     ;; pages start the next page with a fragment of the same
+                     ;; group -- the key listed twice, or a deleted key listed
+                     ;; once from its older value.
+                     ;;
+                     ;; STREAMED, NOT GROUPED. Only the newest row of the group
+                     ;; being read is held, and the row-fn answers inside the read
+                     ;; transaction -- tombstone, or the metadata off the front of
+                     ;; the blob -- so a key with a long, large history costs
+                     ;; reading its rows, not holding them. Every version's
+                     ;; metadata is read, not just the newest's, since which is
+                     ;; newest is known only once the next row arrives; for a
+                     ;; blob in a layout without metadata-only reads (see
+                     ;; `store-decode-meta`) that read decodes the blob.
+                     (let [emit (fn [out [_ _ kb x]]
+                                  (case (nth x 0)
+                                    ;; the newest version decides, as in `-keys`
+                                    :tombstone out
+                                    ;; thrown only for the newest version: `-keys`
+                                    ;; never reads an older one either
+                                    :error (throw (nth x 1))
+                                    :meta (into out (rows->key-metadata key-format)
+                                                [[kb (nth x 1)]])))
+                           row-fn (fn [kb ^ByteSource src]
+                                    (if (or (nil? src) (zero? (.size src)))
+                                      [:tombstone]
+                                      (try [:meta (read-meta kb src)]
+                                           (catch Exception e [:error e]))))]
+                       (loop [rows (scan-entries env {:start start
+                                                      :end reserved-lower-bound
+                                                      :values? true
+                                                      :row-fn row-fn
+                                                      :chunk-size (min default-chunk-size
+                                                                       (max 16 (inc limit)))})
+                              ;; [group-prefix user-key newest-key-bytes row-value]
+                              cur nil
+                              out []
+                              groups 0]
+                         (if-let [[kb x] (first rows)]
+                           (let [uk (kk/store-key->user-key kb)
+                                 prefix (kk/group-prefix uk)]
+                             (cond
+                               ;; a newer version of the group being read
+                               (and cur (java.util.Arrays/equals ^bytes (nth cur 0) prefix))
+                               (recur (rest rows) [prefix uk kb x] out groups)
+
+                               ;; the next group starts and the page is full
+                               (and cur (= (inc groups) limit))
+                               {:keys (emit out cur)
+                                :cursor (bytes->cursor (kk/group-upper-bound (nth cur 1)))}
+
+                               :else
+                               (recur (rest rows) [prefix uk kb x]
+                                      (if cur (emit out cur) out)
+                                      (if cur (inc groups) groups))))
+                           ;; the scan ran out: this is the last page
+                           {:keys (if cur (emit out cur) out) :cursor nil})))
+                     ;; One read transaction of at most `limit` rows, the
+                     ;; metadata read off the mapping as `-keys` does. A full
+                     ;; page MAY be the last one; the next is then empty and
+                     ;; ends the scan, which costs one seek.
+                     (let [rows (n/scan-chunk env {:start start
+                                                   :end reserved-lower-bound
+                                                   :limit limit
+                                                   :values? true
+                                                   :row-fn read-meta})]
+                       {:keys (into [] (rows->key-metadata key-format) rows)
+                        :cursor (when (= (count rows) limit)
+                                  (bytes->cursor (n/key-successor (first (peek rows)))))}))))))
+
+  p/PBatchDelete
+  (-supports-batch-delete? [_] true)
+  (-batch-delete [_ keys opts]
+    ;; Write transactions of at most `batch-delete-chunk` keys. Each one is
+    ;; atomic -- stronger than the contract asks -- and chunking keeps a large
+    ;; sweep from holding LMDB's single writer for its whole length. A chunk
+    ;; that fails is aborted whole, so its keys are reported failed and nothing
+    ;; else; the chunks around it still run.
+    ;;
+    ;; A missing key is deleted: removing nothing is the requested outcome.
+    (async+sync (:sync? opts) *default-sync-translation*
+                (go-try-
+                 (let [;; Encoded up front, so a key this store cannot encode
+                       ;; fails on its own instead of aborting a whole chunk.
+                       encoded (mapv (fn [key]
+                                       (try [key (if versioned? (kk/group-prefix key) (encode-key key-format key)) nil]
+                                            (catch Exception e [key nil e])))
+                                     ;; NOT deduplicated by `=`: -0.0 and 0.0 are
+                                     ;; equal there but distinct keys here, and
+                                     ;; dropping one would report it deleted while
+                                     ;; it stays readable. A key given twice is
+                                     ;; deleted twice, which is harmless.
+                                     keys)
+                       failed (into {} (keep (fn [[key _ e]] (when e [key e]))) encoded)
+                       todo (remove #(nth % 2) encoded)]
+                   (as-> (reduce (fn [acc chunk]
+                                   (try
+                                     (n/with-write-txn [txn env]
+                                       (doseq [[key kb] chunk]
+                                         (if versioned?
+                                           ;; A VERSIONED DELETE IS A TOMBSTONE, as in
+                                           ;; `-dissoc`: a pin taken before it must still
+                                           ;; read the value, and `v/gc!` collects the
+                                           ;; group once no pin can. A key that is
+                                           ;; already absent -- never written, or
+                                           ;; tombstoned -- gets none: it already reads
+                                           ;; as absent, and every tombstone is an entry
+                                           ;; GC must later collect. Read inside the
+                                           ;; write transaction, so no writer can commit
+                                           ;; between the check and the append.
+                                           (when (v/live-in-txn? txn key)
+                                             (v/delete! txn key (next-sequence! txn)))
+                                           (n/del-in-txn txn kb))))
+                                     (update acc :deleted into (map first) chunk)
+                                     (catch Exception e
+                                       (update acc :failed into (map (fn [[key]] [key e])) chunk))))
+                                 {:deleted #{} :failed failed}
+                                 (partition-all batch-delete-chunk todo)) result
+                     ;; A key given twice, or two keys equal under `=`, can
+                     ;; straddle a committed chunk and a failed one. Failed wins:
+                     ;; a retry is idempotent, a false success is not.
+                     (update result :deleted #(reduce disj % (clojure.core/keys (:failed result)))))))))
 
   p/PBinaryKeyValueStore
   (-bget [this key locked-cb opts]
