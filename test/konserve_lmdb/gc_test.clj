@@ -276,6 +276,16 @@
     (let [res (p/-batch-delete store (into [:a] (repeat 1500 :b)) {:sync? true})]
       (is (= {:deleted #{:a :b} :failed {}} res)))))
 
+(deftest keys-equal-under-clojure-equality-are-each-deleted
+  (testing "-0.0 and 0.0 are = but two keys in this store"
+    (with-store [store]
+      (k/assoc store -0.0 :neg {:sync? true})
+      (k/assoc store 0.0 :pos {:sync? true})
+      (is (= 2 (count (k/keys store {:sync? true}))))
+      (let [res (p/-batch-delete store [-0.0 0.0] {:sync? true})]
+        (is (= {} (:failed res)))
+        (is (= [] (k/keys store {:sync? true})))))))
+
 (deftest instant-keys-delete-at-the-store
   (testing "this store orders Instants; deleting them needs nothing more"
     (with-store [store]

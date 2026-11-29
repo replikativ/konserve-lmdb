@@ -1363,8 +1363,12 @@
                      ;; STREAMED, NOT GROUPED. Only the newest row of the group
                      ;; being read is held, and the row-fn answers inside the read
                      ;; transaction -- tombstone, or the metadata off the front of
-                     ;; the blob -- so no value is copied out. A key with a long,
-                     ;; large history costs reading its rows, not holding them.
+                     ;; the blob -- so a key with a long, large history costs
+                     ;; reading its rows, not holding them. Every version's
+                     ;; metadata is read, not just the newest's, since which is
+                     ;; newest is known only once the next row arrives; for a
+                     ;; blob in a layout without metadata-only reads (see
+                     ;; `store-decode-meta`) that read decodes the blob.
                      (let [emit (fn [out [_ _ kb x]]
                                   (case (nth x 0)
                                     ;; the newest version decides, as in `-keys`
@@ -1438,34 +1442,41 @@
                        encoded (mapv (fn [key]
                                        (try [key (if versioned? (kk/group-prefix key) (encode-key key-format key)) nil]
                                             (catch Exception e [key nil e])))
-                                     ;; once each, so no key can land in two
-                                     ;; chunks and come back in both categories
-                                     (distinct keys))
+                                     ;; NOT deduplicated by `=`: -0.0 and 0.0 are
+                                     ;; equal there but distinct keys here, and
+                                     ;; dropping one would report it deleted while
+                                     ;; it stays readable. A key given twice is
+                                     ;; deleted twice, which is harmless.
+                                     keys)
                        failed (into {} (keep (fn [[key _ e]] (when e [key e]))) encoded)
                        todo (remove #(nth % 2) encoded)]
-                   (reduce (fn [acc chunk]
-                             (try
-                               (n/with-write-txn [txn env]
-                                 (doseq [[key kb] chunk]
-                                   (if versioned?
-                                     ;; A VERSIONED DELETE IS A TOMBSTONE, as in
-                                     ;; `-dissoc`: a pin taken before it must still
-                                     ;; read the value, and `v/gc!` collects the
-                                     ;; group once no pin can. A key that is
-                                     ;; already absent -- never written, or
-                                     ;; tombstoned -- gets none: it already reads
-                                     ;; as absent, and every tombstone is an entry
-                                     ;; GC must later collect. Read inside the
-                                     ;; write transaction, so no writer can commit
-                                     ;; between the check and the append.
-                                     (when (v/live-in-txn? txn key)
-                                       (v/delete! txn key (next-sequence! txn)))
-                                     (n/del-in-txn txn kb))))
-                               (update acc :deleted into (map first) chunk)
-                               (catch Exception e
-                                 (update acc :failed into (map (fn [[key]] [key e])) chunk))))
-                           {:deleted #{} :failed failed}
-                           (partition-all batch-delete-chunk todo))))))
+                   (as-> (reduce (fn [acc chunk]
+                                   (try
+                                     (n/with-write-txn [txn env]
+                                       (doseq [[key kb] chunk]
+                                         (if versioned?
+                                           ;; A VERSIONED DELETE IS A TOMBSTONE, as in
+                                           ;; `-dissoc`: a pin taken before it must still
+                                           ;; read the value, and `v/gc!` collects the
+                                           ;; group once no pin can. A key that is
+                                           ;; already absent -- never written, or
+                                           ;; tombstoned -- gets none: it already reads
+                                           ;; as absent, and every tombstone is an entry
+                                           ;; GC must later collect. Read inside the
+                                           ;; write transaction, so no writer can commit
+                                           ;; between the check and the append.
+                                           (when (v/live-in-txn? txn key)
+                                             (v/delete! txn key (next-sequence! txn)))
+                                           (n/del-in-txn txn kb))))
+                                     (update acc :deleted into (map first) chunk)
+                                     (catch Exception e
+                                       (update acc :failed into (map (fn [[key]] [key e])) chunk))))
+                                 {:deleted #{} :failed failed}
+                                 (partition-all batch-delete-chunk todo)) result
+                     ;; A key given twice, or two keys equal under `=`, can
+                     ;; straddle a committed chunk and a failed one. Failed wins:
+                     ;; a retry is idempotent, a false success is not.
+                     (update result :deleted #(reduce disj % (clojure.core/keys (:failed result)))))))))
 
   p/PBinaryKeyValueStore
   (-bget [this key locked-cb opts]
