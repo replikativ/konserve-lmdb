@@ -6,9 +6,13 @@
             [konserve.core :as k]
             [konserve.gc :as gc]
             [konserve.protocols :as p]
+            [konserve-lmdb.buffer :as buf]
+            [konserve-lmdb.keys :as kk]
+            [konserve-lmdb.native :as n]
             [konserve-lmdb.store :as s])
   (:import [java.io File]
-           [java.util Date UUID]))
+           [java.time Instant]
+           [java.util Arrays Date UUID]))
 
 (defn- tmp-path [] (str "/tmp/klmdb-gc-" (UUID/randomUUID)))
 
@@ -135,6 +139,56 @@
                                   (catch clojure.lang.ExceptionInfo e e)))))
           (pr-str bad)))))
 
+;; Over the 512-row read chunk, so the group spans chunks at every page size.
+(deftest a-long-history-is-one-key-at-any-page-size
+  (with-store [store :versioned? true]
+    (doseq [i (range 10)] (k/assoc store i {:v 0} {:sync? true}))
+    (doseq [v (range 600)] (k/assoc store 5 {:v v} {:sync? true}))
+    (k/dissoc store 7 {:sync? true})
+    (doseq [limit [1 2 3 1000]]
+      (let [pages (all-pages store limit true)]
+        (is (= [0 1 2 3 4 5 6 8 9] (listed-keys pages)) (str "limit " limit))
+        (is (= {:v 599} (k/get store 5 nil {:sync? true})))
+        (is (= (by-key (k/keys store {:sync? true})) (by-key (mapcat :keys pages)))
+            (str "the newest version's metadata -- limit " limit))))))
+
+(deftest append-log-entries-are-not-listed
+  (testing "they take page slots, so a page can come back empty and still
+            not be the last"
+    (with-store [store]
+      (k/assoc store :a 1 {:sync? true})
+      (doseq [i (range 5)] (k/append store :log i {:sync? true}))
+      (k/assoc store :z 1 {:sync? true})
+      (let [expected (set (map :key (k/keys store {:sync? true})))]
+        (is (= #{:a :log :z} expected))
+        (doseq [limit [1 2 4]]
+          (let [pages (all-pages store limit true)]
+            (is (= expected (set (listed-keys pages))) (str "limit " limit))
+            (is (= 3 (count (listed-keys pages))) (str "limit " limit))))))))
+
+(deftest a-v1-store-pages-and-deletes
+  (let [path (tmp-path)]
+    (.mkdirs (File. ^String path))
+    (let [env (n/open-env path {})]
+      (try
+        (doseq [i (range 17)]
+          (n/lmdb-put env (buf/encode [:u i])
+                      (buf/encode {:meta {:key [:u i] :type :edn :last-write (Date.)}
+                                   :value {:n i}})))
+        (finally (n/close-env env))))
+    (let [store (s/connect-store path :format :v1)]
+      (try
+        (is (= :v1 (:key-format store)))
+        (let [pages (all-pages store 4 true)]
+          (is (= (set (map #(vector :u %) (range 17))) (set (listed-keys pages))))
+          (is (= 17 (count (listed-keys pages))))
+          (is (= (by-key (k/keys store {:sync? true})) (by-key (mapcat :keys pages)))))
+        (is (= #{[:u 3] [:u 4] [:missing]}
+               (k/batch-dissoc store [[:u 3] [:u 4] [:missing]] {:sync? true})))
+        (is (= 15 (count (k/keys store {:sync? true}))))
+        (is (nil? (k/get store [:u 3] nil {:sync? true})))
+        (finally (s/release-store store) (delete-dir (File. ^String path)))))))
+
 ;;; Batch deletion
 
 (deftest batch-delete-removes-present-and-counts-missing
@@ -195,6 +249,41 @@
           (is (= #{} (:deleted res)))
           (is (= #{:a :b} (set (keys (:failed res))))))
         (finally (delete-dir (File. ^String path)))))))
+
+(deftest a-failed-chunk-is-rolled-back-whole-and-the-others-still-run
+  (with-store [store]
+    (let [ks (mapv #(vector :p %) (range 2500))
+          poison (kk/store-key [:p 500])
+          del-in-txn n/del-in-txn]
+      (k/multi-assoc store (into {} (map (fn [kk] [kk 1])) ks) {:sync? true})
+      (let [res (with-redefs [n/del-in-txn (fn [txn ^bytes kb]
+                                             (if (Arrays/equals kb ^bytes poison)
+                                               (throw (ex-info "provoked" {}))
+                                               (del-in-txn txn kb)))]
+                  (p/-batch-delete store ks {:sync? true}))
+            first-chunk (set (subvec ks 0 1000))]
+        (is (= first-chunk (set (keys (:failed res)))))
+        (is (= (set (subvec ks 1000)) (:deleted res)))
+        (testing "keys deleted before the failure in the same transaction are back"
+          (is (k/exists? store [:p 0] {:sync? true}))
+          (is (k/exists? store [:p 999] {:sync? true})))
+        (is (not (k/exists? store [:p 1000] {:sync? true})))
+        (is (= 1000 (count (k/keys store {:sync? true}))))))))
+
+(deftest duplicate-keys-land-in-one-category
+  (with-store [store]
+    (k/assoc store :a 1 {:sync? true})
+    (let [res (p/-batch-delete store (into [:a] (repeat 1500 :b)) {:sync? true})]
+      (is (= {:deleted #{:a :b} :failed {}} res)))))
+
+(deftest instant-keys-delete-at-the-store
+  (testing "this store orders Instants; deleting them needs nothing more"
+    (with-store [store]
+      (let [a (Instant/ofEpochSecond 1) b (Instant/ofEpochSecond 2)]
+        (k/assoc store a 1 {:sync? true})
+        (k/assoc store b 2 {:sync? true})
+        (is (= {:deleted #{a b} :failed {}} (p/-batch-delete store [a b] {:sync? true})))
+        (is (= [] (k/keys store {:sync? true})))))))
 
 ;;; Through the collector
 

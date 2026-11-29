@@ -1359,25 +1359,55 @@
                      ;; pages start the next page with a fragment of the same
                      ;; group -- the key listed twice, or a deleted key listed
                      ;; once from its older value.
-                     (let [groups (->> (scan-entries env {:start start
-                                                          :end reserved-lower-bound
-                                                          :values? true
-                                                          :chunk-size (min default-chunk-size (inc limit))})
-                                       (partition-by (fn [[kb _]]
-                                                       (vec (kk/group-prefix (kk/store-key->user-key kb))))))
-                           page (vec (take limit groups))
-                           more? (and (= (count page) limit) (boolean (seq (drop limit groups))))]
-                       {:keys (into []
-                                    (comp (map last)
-                                          ;; the newest version decides, as in `-keys`
-                                          (remove (fn [[_ vb]] (v/tombstone? vb)))
-                                          (map (fn [[kb vb]] [kb (read-meta kb vb)]))
-                                          (rows->key-metadata key-format))
-                                    page)
-                        :cursor (when more?
-                                  (bytes->cursor
-                                   (kk/group-upper-bound
-                                    (kk/store-key->user-key (first (last (peek page)))))))})
+                     ;;
+                     ;; STREAMED, NOT GROUPED. Only the newest row of the group
+                     ;; being read is held, and the row-fn answers inside the read
+                     ;; transaction -- tombstone, or the metadata off the front of
+                     ;; the blob -- so no value is copied out. A key with a long,
+                     ;; large history costs reading its rows, not holding them.
+                     (let [emit (fn [out [_ _ kb x]]
+                                  (case (nth x 0)
+                                    ;; the newest version decides, as in `-keys`
+                                    :tombstone out
+                                    ;; thrown only for the newest version: `-keys`
+                                    ;; never reads an older one either
+                                    :error (throw (nth x 1))
+                                    :meta (into out (rows->key-metadata key-format)
+                                                [[kb (nth x 1)]])))
+                           row-fn (fn [kb ^ByteSource src]
+                                    (if (or (nil? src) (zero? (.size src)))
+                                      [:tombstone]
+                                      (try [:meta (read-meta kb src)]
+                                           (catch Exception e [:error e]))))]
+                       (loop [rows (scan-entries env {:start start
+                                                      :end reserved-lower-bound
+                                                      :values? true
+                                                      :row-fn row-fn
+                                                      :chunk-size (min default-chunk-size
+                                                                       (max 16 (inc limit)))})
+                              ;; [group-prefix user-key newest-key-bytes row-value]
+                              cur nil
+                              out []
+                              groups 0]
+                         (if-let [[kb x] (first rows)]
+                           (let [uk (kk/store-key->user-key kb)
+                                 prefix (kk/group-prefix uk)]
+                             (cond
+                               ;; a newer version of the group being read
+                               (and cur (java.util.Arrays/equals ^bytes (nth cur 0) prefix))
+                               (recur (rest rows) [prefix uk kb x] out groups)
+
+                               ;; the next group starts and the page is full
+                               (and cur (= (inc groups) limit))
+                               {:keys (emit out cur)
+                                :cursor (bytes->cursor (kk/group-upper-bound (nth cur 1)))}
+
+                               :else
+                               (recur (rest rows) [prefix uk kb x]
+                                      (if cur (emit out cur) out)
+                                      (if cur (inc groups) groups))))
+                           ;; the scan ran out: this is the last page
+                           {:keys (if cur (emit out cur) out) :cursor nil})))
                      ;; One read transaction of at most `limit` rows, the
                      ;; metadata read off the mapping as `-keys` does. A full
                      ;; page MAY be the last one; the next is then empty and
@@ -1408,7 +1438,9 @@
                        encoded (mapv (fn [key]
                                        (try [key (if versioned? (kk/group-prefix key) (encode-key key-format key)) nil]
                                             (catch Exception e [key nil e])))
-                                     keys)
+                                     ;; once each, so no key can land in two
+                                     ;; chunks and come back in both categories
+                                     (distinct keys))
                        failed (into {} (keep (fn [[key _ e]] (when e [key e]))) encoded)
                        todo (remove #(nth % 2) encoded)]
                    (reduce (fn [acc chunk]
