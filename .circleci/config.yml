@@ -38,6 +38,28 @@ jobs:
             - /home/circleci/.m2
             - /home/circleci/.deps.clj
 
+  backward-compatibility:
+    executor: java22
+    steps:
+      - checkout
+      - restore_cache:
+          key: deps-{{ checksum "deps.edn" }}
+      - run:
+          name: Install Clojure CLI and liblmdb
+          command: |
+            curl -L -O https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh
+            chmod +x linux-install.sh
+            sudo ./linux-install.sh
+            sudo apt-get update
+            sudo apt-get install -y liblmdb0
+      - run:
+          name: Verify standalone and Datahike compatibility
+          command: |
+            bash scripts/backward-compatibility.sh
+            clojure -X:deps prep :aliases '[:datahike]'
+            clojure -M:datahike -e "(require 'konserve-lmdb.datahike-test)(let [counters (ref clojure.test/*initial-report-counters*)] (binding [clojure.test/*report-counters* counters] (clojure.test/test-vars [#'konserve-lmdb.datahike-test/legacy-mutable-root-fails-closed #'konserve-lmdb.datahike-test/durable-adapter-registers-external-gc-root])) (let [{:keys [fail error]} @counters] (System/exit (if (zero? (+ fail error)) 0 1))))"
+          no_output_timeout: 5m
+
 workflows:
   build-test-and-deploy:
     jobs:
@@ -57,6 +79,8 @@ workflows:
           context: docker-deploy
           requires:
             - tools/build
+      - backward-compatibility:
+          context: docker-deploy
       - tools/deploy:
           context:
             - clojars-deploy
@@ -66,6 +90,7 @@ workflows:
               only: main
           requires:
             - unittest
+            - backward-compatibility
       - tools/release:
           context:
             - github-token
