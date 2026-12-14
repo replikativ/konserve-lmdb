@@ -2,6 +2,8 @@
   "Tests for direct LMDB store (bypasses DefaultStore)."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [konserve.core :as k]
+            [konserve.secret :as secret]
+            [konserve.store :as store]
             [konserve.utils :as utils]
             [konserve-lmdb.store :as s]
             [konserve-lmdb.buffer :as buf]
@@ -318,3 +320,29 @@
               (is (= #{:old :new} (set (map :key (k/keys now {:sync? true}))))))
             (finally (s/release-store now))))
         (finally (delete-dir (java.io.File. path)))))))
+
+(deftest public-store-rejects-encryption
+  (let [path (str *test-path* "/unsupported")
+        spec {:backend :lmdb :id (UUID/randomUUID)
+              :config {:encoding {:encryptor {:type :aes-gcm
+                                              :key (secret/secret "unused")}}}}]
+    (doseq [[op dir] [[store/create-store path] [store/connect-store *test-path*]]]
+      (is (= :store-configuration-error
+             (try (op (assoc spec :path dir) {:sync? true})
+                  (catch Exception e (:type (ex-data e)))))))
+    (is (not (.exists (File. path))))))
+
+(deftest public-store-default-options
+  (let [spec {:backend :lmdb :id (UUID/randomUUID) :path (str *test-path* "/defaults")
+              :flags nil :map-size nil}
+        opts {:sync? true}]
+    (try
+      (let [st (store/create-store spec opts)]
+        (try
+          (k/assoc st :example 42 opts)
+          (finally (store/release-store spec st opts))))
+      (let [st (store/connect-store spec opts)]
+        (try
+          (is (= 42 (k/get st :example nil opts)))
+          (finally (store/release-store spec st opts))))
+      (finally (store/delete-store spec opts)))))
