@@ -1,6 +1,7 @@
 # datahike document index (`konserve-lmdb.datahike`)
 
-> **Experimental.** ZFS is not required; this is pure konserve-lmdb + datahike.
+> **Experimental.** This is pure konserve-lmdb + datahike; the adapter does not
+> currently expose the repository's separate ZFS physical-fork optimization.
 > Behind the `:datahike` deps alias, and the API may change.
 
 datahike (like Datomic) restricts attribute values to **scalars**, and its AVET
@@ -20,8 +21,9 @@ holds under schema-on-write: a `:db.type/bytes` value passes validation, and
 `hasch` over the bytes is content-stable, so identical documents dedup and a
 retraction re-finds them by hash.)
 
-The index is its own konserve-lmdb store (one per branch), **navigable** so reads
-project zero-copy. Three key ranges:
+Each immutable index generation is its own navigable konserve-lmdb store, so
+reads project zero-copy. Datahike's commit record names the exact generation;
+there is no adapter-owned mutable branch or `latest` pointer. Four key ranges:
 
 | Key | Value | Purpose |
 |---|---|---|
@@ -142,22 +144,34 @@ hashes are scattered — still zero-copy per field, just not a single scan.
 
 ## Durability & branching
 
-The index implements `IVersionedSecondaryIndex`, so its store persists across
-connects and is branched with the database: a datahike `d/branch!` physically
-forks the index store. By default this is a **hot, consistent LMDB copy**
-(O(n), never disturbs the source). Add a `:fork` config to make it an **O(1) ZFS
-clone** instead — copy-on-write, blocks shared until the branches diverge:
+The index implements Datahike's prepared immutable-generation protocol. A
+transaction builds privately from the exact generation named by its input DB,
+seals and verifies a new generation, and only Datahike's primary root publishes
+its key-map. Failed primary commits abort the private generation; ambiguous
+commits retain it until authoritative GC can reconcile the primary roots.
+Branches therefore diverge by storing different exact generation ids, without
+moving or sharing an adapter-owned mutable pointer.
 
-```clojure
-:db.secondary/config {:path "/klmdb-lab"
-                      :index-paths [...]
-                      :fork {:pool "rpool" :prefix "klmdb-lab"
-                             :mount-base "/klmdb-lab"
-                             :mount {:helper "/opt/klmdb/klmdb-zfs-mount.sh"}}}
-```
+The portable implementation currently makes a full, consistent LMDB
+`compact!` copy for every transaction that changes a document. This is O(n)
+write amplification and is deliberately reported as
+`:generation-strategy :full-lmdb-compact-copy` in the key-map. A future ZFS or
+reflink optimization may replace the physical copy, but `:fork` is currently
+rejected: physical snapshots must preserve this same immutable identity and
+publication protocol before they are exposed here.
 
-With `:fork`, each branch's store is a ZFS dataset under the delegated sandbox and
-a branch is `zfs clone` (see [FORKING.md](FORKING.md) for the privilege modes).
+The LMDB generations use `:storage-owner :external`, so Datahike's konserve GC
+does not delete them. **External generation collection is currently disabled.**
+`gc-generations!` fails with `:gc-coordinator-required`: an arbitrary caller-set
+of ids is not evidence that every Datahike branch, durable pin, historical root,
+and ambiguous commit was included. Konserve's canonical per-store `gc-guard`
+correctly fences in-process writers, but it cannot manufacture an authoritative
+cross-process root snapshot. Collection will be enabled only once a Datahike GC
+coordinator can issue that snapshot/proof (with the same lease/minimum-age
+discipline as primary Konserve GC). Until then, generations and orphaned
+`.preparing-*` workspaces are retained conservatively and may be inspected or
+removed only under external operator coordination.
+
 `-sec-value` returns the full document, so a `:db.secondary/only` attribute
 round-trips through `export-db`/`import-db`.
 
@@ -175,3 +189,5 @@ round-trips through `export-db`/`import-db`.
   bitmap to guide the primary scan instead). Forward-compatible.
 - Valid-time (`:db.valid/*`) is not pushed down; datahike's generic post-filter
   applies if a query sets `:datahike/valid-at`.
+- Touched transactions currently pay for a full LMDB compact-copy; this is a
+  correctness baseline, not the target high-throughput write path.
