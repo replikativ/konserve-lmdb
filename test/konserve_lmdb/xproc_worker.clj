@@ -48,15 +48,38 @@
                  store (s/connect-store path)
                  conflicts (atom 0)]
              (barrier! bdir "incr" (Long/parseLong parties))
-             (dotimes [_ n]
-               (loop []
+             (dotimes [i n]
+               (loop [first? (if (zero? i) true false)]
                  (let [[v r] (k/get store :c nil {:sync? true :with-revision? true})
+                       ;; Every worker holds the same first revision before any
+                       ;; writes, so at least one first write must conflict.
+                       _ (when first? (barrier! bdir "first-read" (Long/parseLong parties)))
                        o (outcome #(k/assoc store :c (inc v) {:sync? true :expected-revision r}))]
                    (case o
                      :accepted nil
-                     :konserve/revision-mismatch (do (swap! conflicts inc) (recur))
+                     :konserve/revision-mismatch (do (swap! conflicts inc) (recur false))
                      (throw (ex-info "unexpected outcome" {:outcome o}))))))
              {:done n :conflicts @conflicts})
+    ;; `v1-a <path> <barrier-dir>` / `v1-b ...`: the emptied-legacy-store
+    ;; sequence. A opens an unmarked (v1) environment and deletes its last key;
+    ;; then B opens the now-empty environment, which initialises it as v2, and
+    ;; create-onlys `:head`; then A tries the same.
+    "v1-a" (let [[bdir] args
+                 store (s/connect-store path)]
+             (k/dissoc store :old {:sync? true})
+             (barrier! bdir "emptied" 2)
+             (barrier! bdir "b-wrote" 2)
+             {:key-format (:key-format store)
+              :domain (k/conditional-write-domain store)
+              :outcome (outcome #(k/assoc store :head :a {:sync? true :expected-revision k/absent}))})
+    "v1-b" (let [[bdir] args]
+             (barrier! bdir "emptied" 2)
+             (let [store (s/connect-store path)
+                   o (outcome #(k/assoc store :head :b {:sync? true :expected-revision k/absent}))]
+               (barrier! bdir "b-wrote" 2)
+               {:key-format (:key-format store)
+                :domain (k/conditional-write-domain store)
+                :outcome o}))
     ;; `first-open <base> <rounds> <parties> <barrier-dir> <id>`: for each round,
     ;; meet the other workers, then be among the FIRST to open a fresh directory
     ;; and create-only `:head` in it. The parent never opens these before.

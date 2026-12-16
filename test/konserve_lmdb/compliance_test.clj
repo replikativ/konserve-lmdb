@@ -57,6 +57,10 @@
           threads 4 per-thread 200
           expected (* threads per-thread)
           barrier (CyclicBarrier. threads)
+          ;; Met once, after EVERY thread has read its first revision and before
+          ;; any first write: all fence on the same revision, so all but one of
+          ;; those first writes must conflict, however the scheduler runs them.
+          first-read (CyclicBarrier. threads)
           conflicts (atom 0)
           unexpected (atom [])]
       (k/assoc-in store [:counter] 0 {:sync? true})
@@ -64,9 +68,11 @@
                 (for [_ (range threads)]
                   (future
                     (.await barrier 30 TimeUnit/SECONDS)
-                    (dotimes [_ per-thread]
+                    (dotimes [i per-thread]
                       (loop [tries 0]
                         (let [rev (k/revision store :counter {:sync? true})
+                              _ (when (and (zero? i) (zero? tries))
+                                  (.await first-read 30 TimeUnit/SECONDS))
                               r (try (k/update-in store [:counter] (fnil inc 0)
                                                   {:sync? true :expected-revision rev})
                                      ::ok
@@ -79,11 +85,13 @@
                                   (recur (inc tries))
                                   (swap! unexpected conj :retries-exhausted)))
                             :else (swap! unexpected conj r))))))))]
-        (doseq [f fs] (deref f 120000 nil)))
+        (doseq [f fs]
+          (when (= ::timeout (deref f 120000 ::timeout))
+            (swap! unexpected conj :timeout))))
       (is (empty? @unexpected) (str "unexpected failures: " (pr-str @unexpected)))
       (is (= expected (k/get-in store [:counter] nil {:sync? true}))
           "every increment must survive")
-      (is (pos? @conflicts)
+      (is (>= @conflicts (dec threads))
           (str "the threads must actually have contended (" @conflicts "); "
                "a run with none shows the fence held but not that it was needed")))))
 

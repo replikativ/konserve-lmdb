@@ -152,7 +152,7 @@
    after a version bump. `:format` forces the decision either way.
 
    Returns `{:key-format :v1|:v2 :versioned? bool}`."
-  [txn path requested versioned? navigable?]
+  [txn path requested versioned? navigable? read-only?]
   (let [marker (some-> (n/get-in-txn txn format-marker-key) boring/decode)
         detected (cond
                    marker                 (:format-version marker)
@@ -162,6 +162,12 @@
       (throw (ex-info (str "Store at " path " uses format v1, but :format :v2 was "
                            "requested. Migrate it, or drop the :format option to "
                            "open it as v1.")
+                      {:type :store-configuration-error :backend "konserve-lmdb"
+                       :path path})))
+    (when (and read-only? (= detected :new))
+      (throw (ex-info (str "Store at " path " has not been initialised, and it was "
+                           "opened read-only (MDB_RDONLY), so it cannot be. Open it "
+                           "writable once first.")
                       {:type :store-configuration-error :backend "konserve-lmdb"
                        :path path})))
     (cond
@@ -229,13 +235,13 @@
    for v1 and encoded its keys differently. Each could then create-only the
    same logical key under a different physical one, both successfully, which
    defeats the fence at the very first write. A read-only environment cannot
-   initialise anything, so it only reads (and a new one fails, as before)."
+   initialise anything, so it only reads, and refuses an uninitialised one."
   [env path requested versioned? navigable? read-only?]
   (if read-only?
     (n/with-read-txn [txn env]
-      (decide-format txn path requested versioned? navigable?))
+      (decide-format txn path requested versioned? navigable? true))
     (n/with-write-txn [txn env]
-      (decide-format txn path requested versioned? navigable?))))
+      (decide-format txn path requested versioned? navigable? false))))
 
 ;;; Helper for registry-aware encode/decode
 
@@ -986,15 +992,26 @@
   (n/with-read-txn [txn (:env store)]
     (current-entry-in-txn store txn key (encode-key (:key-format store) key))))
 
+(defn- valid-revision?
+  "Is `r` a revision this store will fence on? What konserve mints: a non-blank
+   string (a per-JVM random UUID prefix plus a counter). Anything else that
+   happens to be stored under `:revision` -- nil, `false`, a number -- is NOT a
+   token, so it can neither be handed out nor matched. The ONE criterion for both
+   `k/revision` and the comparison: a stored `false` used to be reported as
+   unavailable by one and match a supplied `false` in the other."
+  [r]
+  (and (string? r) (not (.isBlank ^String r))))
+
 (defn- entry-revision
-  "The `:revision` in the metadata of entry bytes `bs`, or nil when there is none
-   to read -- a value written before revisions existed, a Direct-API value, or
-   bytes that do not decode at all. nil is never a usable token; every caller
-   refuses on it."
+  "The valid revision in the metadata of entry bytes `bs`, or nil when there is
+   none -- a value written before revisions existed, a Direct-API value, bytes
+   that do not decode at all, or a stored `:revision` that is not a token (see
+   `valid-revision?`). nil is never a usable token; every caller refuses on it."
   [store ^bytes bs]
   (try
-    (let [m (store-decode-meta store bs (nav-ctx store))]
-      (when (map? m) (:revision m)))
+    (let [m (store-decode-meta store bs (nav-ctx store))
+          r (when (map? m) (:revision m))]
+      (when (valid-revision? r) r))
     (catch Exception _ nil)))
 
 (defn- revision-unavailable [key]
@@ -1003,20 +1020,39 @@
                 "against. Delete it, or write it with konserve, to mint one.")
            {:type :konserve/revision-unavailable :key key}))
 
+(defn- no-domain-reason
+  "Why this store can make no conditional write, or nil when it can (`:machine`).
+
+   MDB_NOLOCK: LMDB keeps no lock table, so it serialises no writers -- not across
+   processes, and, since this store is lock-free, not across threads either.
+
+   A legacy v1 store: its format is decided by the ABSENCE of a marker, and that
+   decision is not durable. Once a v1 handle deletes the last key, another process
+   finds an empty environment and initialises it as v2, so the two handles encode
+   the same logical key to different bytes -- and a create-only write succeeds in
+   each. Fencing therefore requires a marked (v2) store; migrate to get it."
+  [store]
+  (cond
+    (:nolock? store) "it has no writer lock (MDB_NOLOCK)"
+    (= :v1 (:key-format store)) (str "it is a legacy format-v1 store, whose format is not "
+                                     "durable; migrate it to v2 (konserve-lmdb.migrate)")))
+
 (defn- refuse-without-domain!
-  "Refuse `:expected-revision` and `:with-revision?` when this store has no
-   conditional-write domain (MDB_NOLOCK). konserve core refuses both on writes
-   and on `k/revision`; it does not on reads, and a revision handed out by a store
-   that cannot honour it is a token no write here may accept."
-  [store opts]
-  (when (:nolock? store)
-    (when (contains? opts :expected-revision)
-      (throw (ex-info (str "This store has no writer lock (MDB_NOLOCK), so it cannot "
-                           "honour :expected-revision; the conditional write was refused.")
+  "Refuse `:expected-revision` (when `write?`) and `:with-revision?` when this
+   store has no conditional-write domain (see `no-domain-reason`). konserve core
+   refuses both on writes and on `k/revision`; it does not on reads, and a
+   revision handed out by a store that cannot honour it is a token no write here
+   may accept. A READ ignores `:expected-revision`, which an options map shared
+   with writes may carry."
+  [store opts write?]
+  (when-let [why (no-domain-reason store)]
+    (when (and write? (contains? opts :expected-revision))
+      (throw (ex-info (str "This store cannot honour :expected-revision: " why
+                           ". The conditional write was refused.")
                       {:type :konserve/conditional-write-unsupported})))
     (when (:with-revision? opts)
-      (throw (ex-info (str "This store has no writer lock (MDB_NOLOCK), so it has no "
-                           "revisions to report; :with-revision? was refused.")
+      (throw (ex-info (str "This store has no revisions to report: " why
+                           ". :with-revision? was refused.")
                       {:type :konserve/with-revision-unsupported})))))
 
 (defn- check-expected-revision!
@@ -1066,7 +1102,7 @@
    conditional write into an unconditional one. An unconditional unversioned
    write keeps the zero-copy decode it always had."
   [store txn key ^bytes key-bytes decode-fn opts]
-  (refuse-without-domain! store opts)
+  (refuse-without-domain! store opts true)
   (let [conditional? (contains? opts :expected-revision)]
     (if (or conditional? (:versioned? store))
       (let [cur (current-entry-in-txn store txn key key-bytes)]
@@ -1091,16 +1127,14 @@
   ;; reaches no further than the host, and LMDB is explicitly unsafe on a network
   ;; filesystem.
   ;;
-  ;; nil under MDB_NOLOCK. That flag removes the lock table, so LMDB no longer
-  ;; serialises writers at all -- not across processes, and, since this store is
-  ;; lock-free, not across threads either. Claiming a domain there would be the
-  ;; precise failure the protocol exists to prevent; nil makes konserve refuse
-  ;; `:expected-revision` instead.
-  (-conditional-write-domain [this] (when-not (:nolock? this) :machine))
+  ;; nil under MDB_NOLOCK and on a legacy v1 store -- see `no-domain-reason`.
+  ;; Claiming a domain there would be the precise failure the protocol exists to
+  ;; prevent; nil makes konserve refuse `:expected-revision` instead.
+  (-conditional-write-domain [this] (when-not (no-domain-reason this) :machine))
   (-revision [this key opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (refuse-without-domain! this {:with-revision? true})
+                 (refuse-without-domain! this {:with-revision? true} false)
                  ;; Presence first, from the key itself: a zero-length or
                  ;; undecodable Direct-API value is THERE, and answering `absent`
                  ;; for it would invite a create-only write over it.
@@ -1127,7 +1161,7 @@
   (-get-in [this key-vec not-found opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (refuse-without-domain! this opts)
+                 (refuse-without-domain! this opts false)
                  (let [key (first key-vec)
                        path (rest key-vec)
                        ;; A revision-bearing read decides presence as a conditional
@@ -1139,15 +1173,22 @@
                    (if data-bytes
                      ;; Reads the value item only. In a split blob the metadata
                      ;; are never touched -- its length is in the header.
-                     (let [value (if (zero? (alength data-bytes))
-                                   ::no-wrapper
-                                   (store-decode-value this data-bytes))]
+                     (let [value (cond
+                                   (zero? (alength data-bytes)) ::no-wrapper
+                                   ;; A revision-bearing read answers as `k/revision`
+                                   ;; does for bytes that are not a konserve value.
+                                   (:with-revision? opts)
+                                   (try (store-decode-value this data-bytes)
+                                        (catch Exception _ (throw (revision-unavailable key))))
+                                   :else (store-decode-value this data-bytes))]
                        ;; A Direct-API blob can DECODE FINE and still be
                        ;; meaningless here, because arbitrary bytes are often
                        ;; valid CBOR. `store-decode-value` reports the absence
                        ;; of a konserve wrapper structurally rather than
                        ;; relying on the codec to fail, and distinguishes it
                        ;; from a stored nil.
+                       (when (and (identical? ::no-wrapper value) (:with-revision? opts))
+                         (throw (revision-unavailable key)))
                        (when (identical? ::no-wrapper value)
                          (throw (ex-info (str "Data was written with Direct API (store/put), "
                                               "not konserve API (k/assoc). Use store/get to "

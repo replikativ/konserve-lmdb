@@ -9,6 +9,8 @@
             [konserve.compliance-test :refer [conditional-write-compliance-test]]
             [konserve.core :as k]
             [konserve.protocols :as p]
+            [boring.core :as boring]
+            [konserve-lmdb.buffer :as buf]
             [konserve-lmdb.native :as n]
             [konserve-lmdb.store :as s])
   (:import [java.io File]
@@ -54,25 +56,39 @@
    SEPARATE call fenced on that revision, retrying on conflict. konserve takes no
    lock for this store (it is `PLockFreeStore`), so the only thing ordering these
    writers is the comparison inside LMDB's write transaction. Unfenced, this
-   loses increments."
+   loses increments.
+
+   A second barrier, after every thread has read its FIRST revision and before
+   any first write, makes all of them fence on one revision: at least
+   `threads - 1` conflicts are guaranteed, whatever the scheduler does. Any other
+   outcome, and a thread that does not finish in time, is recorded in
+   `:unexpected`."
   [store threads per]
   (k/assoc store :c 0 {:sync? true})
   (let [conflicts (atom 0)
-        barrier (CyclicBarrier. threads)
+        unexpected (atom [])
+        start (CyclicBarrier. threads)
+        first-read (CyclicBarrier. threads)
         fs (doall
             (for [_ (range threads)]
               (future
-                (.await barrier 30 TimeUnit/SECONDS)
-                (dotimes [_ per]
-                  (loop []
-                    (let [[v r] (k/get store :c nil {:sync? true :with-revision? true})]
-                      (when (= :konserve/revision-mismatch
-                               (outcome #(k/assoc store :c (inc v) {:sync? true :expected-revision r})))
-                        (swap! conflicts inc)
-                        (recur))))))))]
-    (run! #(deref % 120000 ::timeout) fs)
+                (.await start 30 TimeUnit/SECONDS)
+                (dotimes [i per]
+                  (loop [first? (if (zero? i) true false)]
+                    (let [[v r] (k/get store :c nil {:sync? true :with-revision? true})
+                          _ (when first? (.await first-read 30 TimeUnit/SECONDS))
+                          o (outcome #(k/assoc store :c (inc v) {:sync? true :expected-revision r}))]
+                      (case o
+                        :ok nil
+                        :konserve/revision-mismatch (do (swap! conflicts inc) (recur false))
+                        (swap! unexpected conj o))))))))]
+    (doseq [f fs]
+      (let [r (try (deref f 120000 ::timeout) (catch Exception e e))]
+        (when (or (= ::timeout r) (instance? Throwable r))
+          (swap! unexpected conj r))))
     {:final (k/get store :c nil {:sync? true})
-     :conflicts @conflicts}))
+     :conflicts @conflicts
+     :unexpected @unexpected}))
 
 (deftest versioned-store-contract-test
   (testing "konserve's contract holds in versioned mode too, where a write appends a
@@ -190,6 +206,9 @@
                      (outcome #(k/assoc store :d 1 {:sync? true :expected-revision "any"}))))
               (is (= :konserve/revision-unavailable (outcome #(k/revision store :d {:sync? true})))
                   "present, with no revision -- neither `absent` nor a codec error")
+              (is (= :konserve/revision-unavailable
+                     (outcome #(k/get store :d nil {:sync? true :with-revision? true})))
+                  "and a revision-bearing read answers the same")
               (is (same?))
               (finally (s/release-store store)))))))))
 
@@ -203,8 +222,8 @@
           (is (= :konserve/revision-mismatch
                  (outcome #(k/assoc store :z 1 {:sync? true :expected-revision k/absent}))))
           (is (= :konserve/revision-unavailable (outcome #(k/revision store :z {:sync? true}))))
-          (is (not= [nil k/absent] (try (k/get store :z nil {:sync? true :with-revision? true})
-                                        (catch Exception _ :refused)))
+          (is (= :konserve/revision-unavailable
+                 (outcome #(k/get store :z nil {:sync? true :with-revision? true})))
               "a revision-bearing read must not report it absent")
           (testing "once it is deleted, create-only succeeds"
             (s/del store :z)
@@ -216,6 +235,34 @@
         (try
           (s/put store :z (byte-array 0))
           (is (= k/absent (k/revision store :z {:sync? true})))
+          (finally (s/release-store store)))))))
+
+(deftest invalid-stored-revision-test
+  (testing "a stored `:revision` that is not a token konserve mints -- `false`, a
+            number, a blank string -- is unavailable to `k/revision` AND to the
+            comparison: never handed out, never matched"
+    (doseq [versioned? modes
+            bad [false 0 "" nil]]
+      (testing (str "versioned? " versioned? ", stored " (pr-str bad))
+        (with-dir [dir]
+          (let [store (connect dir :versioned? versioned?)]
+            (try
+              (p/-assoc-in store [:k] (constantly {:key :k :type :edn :revision bad})
+                           :existing {:sync? true})
+              (is (= :konserve/revision-unavailable (outcome #(k/revision store :k {:sync? true}))))
+              (when (some? bad)
+                (is (= :konserve/revision-unavailable
+                       (outcome #(k/assoc store :k :replacement {:sync? true :expected-revision bad})))
+                    "the stored non-token does not match the same value supplied"))
+              (is (= :existing (k/get store :k nil {:sync? true})))
+              (finally (s/release-store store))))))))
+  (testing "the reviewer's form: konserve-shaped bytes written through the Direct API"
+    (with-dir [dir]
+      (let [store (connect dir)]
+        (try
+          (s/put store :k (boring/encode {:meta {:revision false} :value :existing}))
+          (is (= :konserve/revision-unavailable
+                 (outcome #(k/assoc store :k :replacement {:sync? true :expected-revision false}))))
           (finally (s/release-store store)))))))
 
 (deftest direct-api-unversioned-interleaving-test
@@ -332,9 +379,10 @@
         (with-dir [dir]
           (let [store (connect dir :versioned? versioned?)]
             (try
-              (let [{:keys [final conflicts]} (fenced-increments store 4 250)]
+              (let [{:keys [final conflicts unexpected]} (fenced-increments store 4 250)]
+                (is (empty? unexpected) (pr-str unexpected))
                 (is (= 1000 final) "every increment survives")
-                (is (pos? conflicts) "and the writers actually contended"))
+                (is (>= conflicts 3) "and the writers actually contended"))
               (finally (s/release-store store)))))))))
 
 (deftest nolock-claims-no-domain-test
@@ -358,6 +406,10 @@
               (is (refused? (outcome #(k/assoc store :k 2 (assoc o :with-revision? true)))))
               (is (refused? (outcome #(k/update-in store [:k :a] inc (assoc o :expected-revision k/absent)))))
               (is (refused? (outcome #(k/update-in store [:k :a] inc (assoc o :with-revision? true)))))
+              (testing "an ordinary read is not refused for carrying a write option"
+                (is (= :ok (outcome #(k/get store :k nil (assoc o :expected-revision "unused")))))
+                (is (= :ok (outcome #(k/get store :k nil (assoc o :with-revision? false
+                                                                :expected-revision "unused"))))))
               (testing "nothing was written by the refused calls"
                 (is (= {:a 1} (k/get store :k nil {:sync? true})))
                 (is (false? (k/exists? store :n {:sync? true}))))
@@ -366,6 +418,48 @@
                 (is (refused? (outcome #(p/-revision store :k o))))
                 (is (refused? (outcome #(p/-assoc-in store [:n] identity 1 (assoc o :expected-revision k/absent))))))))
           (finally (s/release-store store)))))))
+
+(defn- make-v1-env!
+  "An environment as konserve-lmdb wrote it before format v2: v1 (buffer)
+   encoded keys and no format marker."
+  [^File dir entries]
+  (let [env (n/open-env (.getPath dir) :map-size map-size)]
+    (try
+      (doseq [[k v] entries]
+        (n/lmdb-put env (buf/encode k) (buf/encode {:meta {:key k :type :edn} :value v})))
+      (finally (n/close-env env)))))
+
+(deftest legacy-v1-store-claims-no-domain-test
+  (testing "a legacy v1 store's format is decided by a marker's ABSENCE, which is
+            not durable, so it claims no conditional-write domain: revisions and
+            conditional writes are refused; ordinary reads and writes still work"
+    (with-dir [dir]
+      (make-v1-env! dir {:old 1})
+      (let [store (connect dir)
+            refused? #{:konserve/conditional-write-unsupported
+                       :konserve/with-revision-unsupported}]
+        (try
+          (is (= :v1 (:key-format store)))
+          (is (nil? (k/conditional-write-domain store)))
+          (doseq [sync? [true false]
+                  :let [o {:sync? sync?}]]
+            (is (refused? (outcome #(k/revision store :old o))))
+            (is (refused? (outcome #(k/get store :old nil (assoc o :with-revision? true)))))
+            (is (refused? (outcome #(k/assoc store :head 1 (assoc o :expected-revision k/absent)))))
+            (is (refused? (outcome #(k/update-in store [:old] inc (assoc o :expected-revision k/absent))))))
+          (is (false? (k/exists? store :head {:sync? true})))
+          (is (= 1 (k/get store :old nil {:sync? true})))
+          (k/assoc store :new 2 {:sync? true})
+          (is (= 2 (k/get store :new nil {:sync? true})))
+          (finally (s/release-store store)))))))
+
+(deftest read-only-uninitialised-test
+  (testing "an environment that was never initialised, opened read-only, is refused
+            with a configuration error rather than a native failure"
+    (with-dir [dir]
+      (n/close-env (n/open-env (.getPath dir) :map-size map-size))
+      (is (= :store-configuration-error
+             (outcome #(s/connect-store (.getPath dir) :flags n/MDB_RDONLY)))))))
 
 (deftest copied-environment-test
   (testing "a physical copy of the environment -- a fork, a backup -- carries every
@@ -470,3 +564,20 @@
                          (k/get store :head nil {:sync? true})))
                   (is (= 1 (count (k/keys store {:sync? true}))))
                   (finally (s/release-store store)))))))))))
+
+
+(deftest ^:slow emptied-legacy-store-test
+  (testing "the review's sequence across two PROCESSES: A opens a legacy v1 store
+            and deletes its last key; B opens the now-empty environment, which
+            initialises it as v2, and create-onlys `:head`; A then tries the same.
+            The two encode keys differently, so before the fix BOTH succeeded.
+            A's handle has no conditional-write domain, so its write is refused."
+    (with-dir [dir]
+      (with-dir [bdir]
+        (make-v1-env! dir {:old 1})
+        (let [[a b] (mapv deref [(run-worker "v1-a" (.getPath dir) (.getPath bdir))
+                                 (run-worker "v1-b" (.getPath dir) (.getPath bdir))])]
+          (is (= {:key-format :v1 :domain nil :outcome :konserve/conditional-write-unsupported} a)
+              (pr-str a))
+          (is (= {:key-format :v2 :domain :machine :outcome :accepted} b)
+              (pr-str b)))))))
