@@ -122,6 +122,62 @@ For API usage (assoc, get, multi-assoc, keys, etc.), see the [konserve documenta
 - **Lock-free operations**: LMDB provides MVCC, no application-level locking needed
 - **Multi-key operations**: Atomic bulk operations supported
 - **Efficient key enumeration**: `keys` uses metadata-only decoding for GC efficiency
+- **Conditional writes**: `:expected-revision` on `assoc`/`assoc-in`/`update-in`, see below
+
+#### Conditional writes (`:expected-revision`)
+
+The store implements konserve's `PConditionalWrite` and `PSelfConditionalWrite`:
+the revision comparison runs inside the same LMDB write transaction as the read it
+compares and the put it guards.
+
+```clojure
+(let [[v rev] (k/get store :head nil {:sync? true :with-revision? true})]
+  ;; refused with :konserve/revision-mismatch if anyone wrote :head since
+  (k/assoc store :head (next-head v) {:sync? true :expected-revision rev}))
+
+(k/assoc store :head init {:sync? true :expected-revision k/absent}) ; create only
+```
+
+- **Domain `:machine`.** LMDB's writer lock lives in its lock file, so the fence
+  holds against every process that opens the environment on this host -- one
+  handle per process (see Thread Safety below). It does not reach further: LMDB on
+  a network filesystem is unsupported (see below), and with `MDB_NOLOCK` there is
+  no writer lock at all, so such a store reports no domain and refuses
+  `:expected-revision` and revision-bearing reads (`:with-revision?`, `k/revision`).
+  A legacy **format-v1** store reports no domain either (see "Migrating a v1
+  store"): migrate it to get conditional writes.
+- **Any token other than the stored revision or `k/absent` is refused** --
+  including `false` -- and refused before anything is written or any update
+  function runs.
+- **The revision** is konserve's opaque token in the key's metadata: a random UUID
+  prefix chosen once per JVM plus a counter, so tokens do not repeat in practice,
+  including after a delete and re-create. Every konserve write (`assoc`,
+  `update-in`, `bassoc`, `multi-assoc`) mints a new one, conditional or not, so an
+  unconditional write moves it too -- unless the caller's own metadata function
+  overwrites `:revision`, which konserve currently applies after minting and this
+  store does not undo. Do not put `:revision` in a metadata function.
+- **Keys with no revision** -- written by a konserve-lmdb that predates conditional
+  writes, or through the Direct API, or whose stored `:revision` is not a token
+  konserve mints (a non-blank string) -- cannot be fenced on: `k/revision` raises
+  `:konserve/revision-unavailable`, as does a conditional write, and create-only
+  (`k/absent`) is refused because the key exists. A revision-bearing get returns
+  `[value nil]` for a konserve value without a usable revision, and raises
+  `:konserve/revision-unavailable` for bytes that are not a konserve value. One ordinary konserve write
+  mints a revision -- except over Direct-API bytes that are not a konserve value,
+  where the write fails decoding the old value; delete the key (`k/dissoc`) first.
+- **The Direct API does not participate, and on an UNVERSIONED store only.**
+  `put`/`multi-put`/`del` write no metadata, so they cannot be fenced; a
+  Direct-API write of a value that is NOT a konserve-encoded entry strands any
+  revision a fenced writer holds, which is then refused rather than accepted.
+  Writing konserve-shaped bytes through the Direct API -- for example restoring
+  raw bytes read earlier with `get` -- restores whatever revision they carry and
+  is outside the fence. On a VERSIONED store, mixing the Direct API
+  with konserve writes on one key is unsupported and fencing gives no guarantee
+  there: a Direct-API `put` lands below every version and does not change what a
+  konserve read or revision sees.
+- **A copy of the environment** (a `konserve-lmdb.fork` clone, `compact!`, a backup)
+  carries revisions verbatim. From then on the two are independent stores: each
+  fences only its own writers.
 
 ### Direct API (Maximum Performance)
 
@@ -506,6 +562,13 @@ ones in boring — both decode fine, nothing breaks. What a v1 store cannot do i
 the ordered-key features: `scan` / `scan-keys` / `project` and versioned history
 all refuse on it. Migrating is how you opt into those.
 
+A v1 store has **no conditional writes**: it reports no conditional-write domain
+and refuses `:expected-revision`, `:with-revision?` and `k/revision`. Its format
+is recognised by the absence of a marker, which is not durable -- once its last
+key is deleted, the next process to open it initialises it as v2, while a handle
+still open as v1 keeps encoding keys the old way, so the two could each
+create-only the "same" key. Migrate to v2 to fence.
+
 To get ordered access, migrate:
 
 ```clojure
@@ -622,7 +685,22 @@ While `MDB_WRITEMAP` is faster, it has risks:
 - Filesystem errors may crash the process instead of returning errors
 - Use only when performance is critical and you have good backups
 
+#### Opening While Another Process Closes
+
+LMDB's last user of an environment destroys the mutexes in its lock file when it
+closes, and a process opening at that moment can be left with an unusable handle
+whose first transaction fails with `EINVAL`. `connect-store` retries that
+internally; if it persists (another process keeps the half-opened lock file
+pinned) it raises `:konserve-lmdb/environment-open-race`, which is safe to retry.
+Nothing is written or corrupted either way.
+
 #### Thread Safety
+
+Open an environment ONCE per process and share that store across all threads.
+LMDB forbids opening the same environment twice in one process: the second open can
+re-initialise the lock file under the first, and closing either releases locks
+the other relies on -- which also undoes the cross-process writer exclusion that
+conditional writes rest on.
 
 LMDB environments are thread-safe. You can share a single store across all threads. However:
 - Write transactions are serialized (one at a time)
@@ -842,6 +920,7 @@ The store implements all standard konserve protocols:
 - `PBatchDelete` - non-atomic batch deletion in bounded write transactions (`k/batch-dissoc`, used by `sweep!`)
 - `PMultiKeyEDNValueStore` - multi-get, multi-assoc, multi-dissoc
 - `PLockFreeStore` - indicates MVCC-based concurrency
+- `PConditionalWrite`, `PSelfConditionalWrite` - `:expected-revision`, domain `:machine`
 
 ## Experimental namespaces
 

@@ -61,6 +61,7 @@
 (def ^:const MDB_WRITEMAP  0x80000)   ; Use writeable mmap - faster but less safe
 (def ^:const MDB_MAPASYNC  0x100000)  ; Async flushes with WRITEMAP
 (def ^:const MDB_NOTLS     0x200000)  ; Don't use thread-local storage
+(def ^:const MDB_NOLOCK    0x400000)  ; No lock table: caller serialises writers
 (def ^:const MDB_NORDAHEAD 0x800000)  ; Don't use read-ahead - reduces memory pressure
 (def ^:const MDB_NOTFOUND  -30798)
 (def ^:const MDB_CP_COMPACT 0x01)  ; omit free pages when copying
@@ -529,6 +530,56 @@
   (when-let [[size seg] (get-segment txn key-bytes)]
     (segment->byte-buffer seg size)))
 
+(def ^:private EINVAL 22)
+
+(defn- open-env-once
+  "One attempt at `open-env`. Any failure after `mdb_env_create` closes the
+   handle (LMDB requires it: \"if this function fails, mdb_env_close() must be
+   called\") and the arena before rethrowing, so a failed open leaks nothing."
+  [path map-size flags]
+  (let [arena (mem/shared-arena)
+        env-ptr-holder (mem/alloc-instance ::mem/pointer arena)
+        read-only? (pos? (bit-and flags MDB_RDONLY))]
+    (try
+      (check-rc (mdb-env-create env-ptr-holder) "mdb_env_create")
+      (catch Throwable t
+        (.close ^Arena arena)
+        (throw t)))
+    (let [env-ptr (mem/read-address env-ptr-holder 0)]
+      (try
+        (check-rc (mdb-env-set-mapsize env-ptr map-size) "mdb_env_set_mapsize")
+        (check-rc (mdb-env-set-maxdbs env-ptr 1) "mdb_env_set_maxdbs")
+        (check-rc (mdb-env-open env-ptr path flags 0644) "mdb_env_open")
+        ;; Open default database
+        (let [txn-ptr-holder (mem/alloc-instance ::mem/pointer arena)
+              ;; Use read txn if read-only mode
+              txn-flags (if read-only? MDB_RDONLY 0)]
+          (check-rc (mdb-txn-begin env-ptr nil txn-flags txn-ptr-holder) "mdb_txn_begin")
+          (let [txn-ptr (mem/read-address txn-ptr-holder 0)
+                dbi-holder (mem/alloc-instance ::mem/int arena)
+                ;; Don't use MDB_CREATE for read-only (DB already exists)
+                dbi-flags (if read-only? 0 MDB_CREATE)
+                rc (mdb-dbi-open txn-ptr nil dbi-flags dbi-holder)]
+            (when-not (zero? rc)
+              (mdb-txn-abort txn-ptr)
+              (check-rc rc "mdb_dbi_open"))
+            (let [dbi (mem/read-int dbi-holder 0)]
+              (check-rc (mdb-txn-commit txn-ptr) "mdb_txn_commit")
+              ;; Create per-env pools to avoid cross-env use-after-free
+              (->LMDBEnv env-ptr dbi arena
+                         (ConcurrentLinkedDeque.)
+                         (ConcurrentLinkedDeque.)
+                         (AtomicBoolean. false)
+                         (AtomicLong. 0)))))
+        (catch Throwable t
+          (mdb-env-close env-ptr)
+          (.close ^Arena arena)
+          (throw t))))))
+
+(def ^:private open-attempts
+  "How often `open-env` retries the close race below before giving up."
+  50)
+
 (defn open-env
   "Open an LMDB environment. Returns LMDBEnv record.
 
@@ -536,46 +587,55 @@
      :map-size  - Size of memory map in bytes (default 1GB)
      :flags     - Environment flags (default 0)
                   Use MDB_RDONLY for read-only access to existing DB
-                  (allows concurrent reading while another process writes)"
+                  (allows concurrent reading while another process writes)
+
+   RETRIES ONE LMDB RACE: opening while the environment's last other user is
+   closing it. A closing process that finds itself alone takes the lock file's
+   exclusive lock and DESTROYS the shared mutexes in it. An opener that asked for
+   the exclusive lock during that moment is refused, waits for a shared lock,
+   gets it once the closer is gone -- and then trusts a lock file whose mutexes
+   are destroyed: its first transaction fails with EINVAL (glibc's answer for a
+   destroyed robust mutex). Nothing is written and nothing is corrupt; the handle
+   is simply unusable. Closing it and opening again works, because an opener
+   that is alone takes the exclusive lock and re-initialises the mutexes. So an
+   EINVAL from the FIRST transaction is retried with a short backoff, and after
+   `open-attempts` it surfaces as `:konserve-lmdb/environment-open-race`, which a
+   caller may retry too. Seen with two processes opening a fresh directory at
+   once under load, where one had already finished and closed."
   [path & {:keys [map-size flags]
            :or {map-size (* 1024 1024 1024)
                 flags 0}}]
-  (let [arena (mem/shared-arena)
-        env-ptr-holder (mem/alloc-instance ::mem/pointer arena)
-        read-only? (pos? (bit-and flags MDB_RDONLY))
-        ;; MDB_NOTLS, always. Without it LMDB parks each read transaction's lock-table slot in
-        ;; THREAD-LOCAL storage: "Starting a read-only transaction normally ties a lock table
-        ;; slot to the current thread until the environment closes or the thread exits", and the
-        ;; table holds only 126 slots by default. We run on core.async's dispatch pool and on
-        ;; arbitrary caller threads, so slots would be pinned by threads that never touch LMDB
-        ;; again, until the process eventually hits MDB_READERS_FULL. NOTLS ties the slot to the
-        ;; transaction instead of the thread, which is what a thread-pooled caller needs — and it
-        ;; is what makes the exported zero-copy read API (with-read-txn / get-segment) safe to
-        ;; hold across a go-block park. It costs nothing.
-        flags (bit-or flags MDB_NOTLS)]
-    (check-rc (mdb-env-create env-ptr-holder) "mdb_env_create")
-    (let [env-ptr (mem/read-address env-ptr-holder 0)]
-      (check-rc (mdb-env-set-mapsize env-ptr map-size) "mdb_env_set_mapsize")
-      (check-rc (mdb-env-set-maxdbs env-ptr 1) "mdb_env_set_maxdbs")
-      (check-rc (mdb-env-open env-ptr path flags 0644) "mdb_env_open")
-      ;; Open default database
-      (let [txn-ptr-holder (mem/alloc-instance ::mem/pointer arena)
-            ;; Use read txn if read-only mode
-            txn-flags (if read-only? MDB_RDONLY 0)]
-        (check-rc (mdb-txn-begin env-ptr nil txn-flags txn-ptr-holder) "mdb_txn_begin")
-        (let [txn-ptr (mem/read-address txn-ptr-holder 0)
-              dbi-holder (mem/alloc-instance ::mem/int arena)
-              ;; Don't use MDB_CREATE for read-only (DB already exists)
-              dbi-flags (if read-only? 0 MDB_CREATE)]
-          (check-rc (mdb-dbi-open txn-ptr nil dbi-flags dbi-holder) "mdb_dbi_open")
-          (let [dbi (mem/read-int dbi-holder 0)]
-            (check-rc (mdb-txn-commit txn-ptr) "mdb_txn_commit")
-            ;; Create per-env pools to avoid cross-env use-after-free
-            (->LMDBEnv env-ptr dbi arena
-                       (ConcurrentLinkedDeque.)
-                       (ConcurrentLinkedDeque.)
-                       (AtomicBoolean. false)
-                       (AtomicLong. 0))))))))
+  ;; MDB_NOTLS, always. Without it LMDB parks each read transaction's lock-table slot in
+  ;; THREAD-LOCAL storage: "Starting a read-only transaction normally ties a lock table
+  ;; slot to the current thread until the environment closes or the thread exits", and the
+  ;; table holds only 126 slots by default. We run on core.async's dispatch pool and on
+  ;; arbitrary caller threads, so slots would be pinned by threads that never touch LMDB
+  ;; again, until the process eventually hits MDB_READERS_FULL. NOTLS ties the slot to the
+  ;; transaction instead of the thread, which is what a thread-pooled caller needs — and it
+  ;; is what makes the exported zero-copy read API (with-read-txn / get-segment) safe to
+  ;; hold across a go-block park. It costs nothing.
+  (let [flags (bit-or flags MDB_NOTLS)]
+    (loop [attempt 1]
+      (let [r (try (open-env-once path map-size flags)
+                   (catch clojure.lang.ExceptionInfo e
+                     (let [{:keys [rc context]} (ex-data e)]
+                       (if (and (= rc EINVAL) (= context "mdb_txn_begin"))
+                         ::close-race
+                         (throw e)))))]
+        (cond
+          (not= r ::close-race) r
+
+          (< attempt open-attempts)
+          (do (Thread/sleep (long (+ attempt (rand-int (* 2 attempt)))))
+              (recur (inc attempt)))
+
+          :else
+          (throw (ex-info (str "Could not open the LMDB environment at " path ": its first "
+                               "transaction failed with EINVAL " open-attempts " times. "
+                               "That is LMDB's lock file caught mid-close by another "
+                               "process; retry the open.")
+                          {:type :konserve-lmdb/environment-open-race
+                           :rc EINVAL :path path :attempts open-attempts})))))))
 
 (defn close-env
   "Close an LMDB environment. IDEMPOTENT, and it DRAINS in-flight operations first.
@@ -872,18 +932,24 @@
     (System/arraycopy k 0 out 0 n)
     out))
 
+(defn empty-in-txn?
+  "Is the database empty, as `txn` (read or write) sees it? A cursor step to the
+   first entry, so O(1)."
+  [txn]
+  (with-cursor [cur txn]
+    (with-cursor-scope [ar kv dv]
+      (let [rc (mdb-cursor-get cur kv dv MDB_FIRST)]
+        (cond
+          (zero? rc)          false
+          (= rc MDB_NOTFOUND) true
+          :else               (do (check-rc rc "mdb_cursor_get") true))))))
+
 (defn empty-db?
   "Is the database empty? A cursor step to the first entry, so this is O(1)
    rather than the O(n) `lmdb-keys` would cost to answer the same question."
   [env]
   (with-read-txn [txn env]
-    (with-cursor [cur txn]
-      (with-cursor-scope [ar kv dv]
-        (let [rc (mdb-cursor-get cur kv dv MDB_FIRST)]
-          (cond
-            (zero? rc)          false
-            (= rc MDB_NOTFOUND) true
-            :else               (do (check-rc rc "mdb_cursor_get") true)))))))
+    (empty-in-txn? txn)))
 
 (defn get-in-txn
   "Get value within a transaction (read or write). Returns byte array or nil."
@@ -896,6 +962,25 @@
         (let [rc (mdb-get txn-ptr dbi key-val data-val)]
           (cond
             (zero? rc) (read-mdb-val data-val)
+            (= rc MDB_NOTFOUND) nil
+            :else (check-rc rc "mdb_get")))))))
+
+(defn entry-in-txn
+  "The bytes stored at `key-bytes` as `txn` (read or write) sees them: nil when
+   the key is ABSENT, and an EMPTY array for a zero-length value.
+
+   `get-in-txn` answers nil for both, because `read-mdb-val` drops a zero-length
+   value. That is fine for a read and wrong for a presence decision: a
+   create-only write took the empty value for absence and overwrote it. This
+   decides on `mdb_get`'s return code instead."
+  ^bytes [{:keys [env txn-ptr]} ^bytes key-bytes]
+  (let [{:keys [dbi]} env]
+    (with-open [scratch (Arena/ofConfined)]
+      (with-pooled-vals env [key-val data-val]
+        (fill-mdb-val scratch key-val key-bytes)
+        (let [rc (mdb-get txn-ptr dbi key-val data-val)]
+          (cond
+            (zero? rc) (or (read-mdb-val data-val) (byte-array 0))
             (= rc MDB_NOTFOUND) nil
             :else (check-rc rc "mdb_get")))))))
 
