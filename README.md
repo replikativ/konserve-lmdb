@@ -685,6 +685,15 @@ While `MDB_WRITEMAP` is faster, it has risks:
 - Filesystem errors may crash the process instead of returning errors
 - Use only when performance is critical and you have good backups
 
+#### Opening While Another Process Closes
+
+LMDB's last user of an environment destroys the mutexes in its lock file when it
+closes, and a process opening at that moment can be left with an unusable handle
+whose first transaction fails with `EINVAL`. `connect-store` retries that
+internally; if it persists (another process keeps the half-opened lock file
+pinned) it raises `:konserve-lmdb/environment-open-race`, which is safe to retry.
+Nothing is written or corrupted either way.
+
 #### Thread Safety
 
 Open an environment ONCE per process and share that store across all threads.
