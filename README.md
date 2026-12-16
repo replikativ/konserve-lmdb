@@ -144,6 +144,8 @@ compares and the put it guards.
   a network filesystem is unsupported (see below), and with `MDB_NOLOCK` there is
   no writer lock at all, so such a store reports no domain and refuses
   `:expected-revision` and revision-bearing reads (`:with-revision?`, `k/revision`).
+  A legacy **format-v1** store reports no domain either (see "Migrating a v1
+  store"): migrate it to get conditional writes.
 - **Any token other than the stored revision or `k/absent` is refused** --
   including `false` -- and refused before anything is written or any update
   function runs.
@@ -155,15 +157,20 @@ compares and the put it guards.
   overwrites `:revision`, which konserve currently applies after minting and this
   store does not undo. Do not put `:revision` in a metadata function.
 - **Keys with no revision** -- written by a konserve-lmdb that predates conditional
-  writes, or through the Direct API -- cannot be fenced on: `k/revision` raises
-  `:konserve/revision-unavailable`, as does a conditional write, and create-only
+  writes, or through the Direct API, or whose stored `:revision` is not a token
+  konserve mints (a non-blank string) -- cannot be fenced on: `k/revision` raises
+  `:konserve/revision-unavailable`, as do a revision-bearing get and a conditional
+  write, and create-only
   (`k/absent`) is refused because the key exists. One ordinary konserve write
   mints a revision -- except over Direct-API bytes that are not a konserve value,
   where the write fails decoding the old value; delete the key (`k/dissoc`) first.
 - **The Direct API does not participate, and on an UNVERSIONED store only.**
   `put`/`multi-put`/`del` write no metadata, so they cannot be fenced; a
-  Direct-API write over a key strands any revision a fenced writer holds, which is
-  then refused rather than accepted. On a VERSIONED store, mixing the Direct API
+  Direct-API write of a value that is NOT a konserve-encoded entry strands any
+  revision a fenced writer holds, which is then refused rather than accepted.
+  Writing konserve-shaped bytes through the Direct API -- for example restoring
+  raw bytes read earlier with `get` -- restores whatever revision they carry and
+  is outside the fence. On a VERSIONED store, mixing the Direct API
   with konserve writes on one key is unsupported and fencing gives no guarantee
   there: a Direct-API `put` lands below every version and does not change what a
   konserve read or revision sees.
@@ -553,6 +560,13 @@ actively-written v1 store ends up with old values in the legacy layout and new
 ones in boring — both decode fine, nothing breaks. What a v1 store cannot do is
 the ordered-key features: `scan` / `scan-keys` / `project` and versioned history
 all refuse on it. Migrating is how you opt into those.
+
+A v1 store has **no conditional writes**: it reports no conditional-write domain
+and refuses `:expected-revision`, `:with-revision?` and `k/revision`. Its format
+is recognised by the absence of a marker, which is not durable -- once its last
+key is deleted, the next process to open it initialises it as v2, while a handle
+still open as v1 keeps encoding keys the old way, so the two could each
+create-only the "same" key. Migrate to v2 to fence.
 
 To get ordered access, migrate:
 
