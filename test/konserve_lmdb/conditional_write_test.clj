@@ -580,3 +580,38 @@
               (pr-str a))
           (is (= {:key-format :v2 :domain :machine :outcome :accepted} b)
               (pr-str b)))))))
+
+(deftest ^:slow open-during-close-race-test
+  (testing "LMDB's close race, made deterministic. The last user of an environment
+            destroys the mutexes in its lock file on close; an opener that then
+            holds only a SHARED lock (because some other process held one when it
+            asked for the exclusive lock) trusts that lock file and fails its first
+            transaction with EINVAL. open-env retries that, and surfaces a clear,
+            retryable error if it persists -- never a bare EINVAL."
+    (with-dir [dir]
+      (with-dir [bdir]
+        ;; Open and close alone: the close takes the exclusive lock and destroys
+        ;; the lock file's mutexes, leaving its magic intact.
+        (s/release-store (connect dir))
+        (let [holder (run-worker "hold-lock" (.getPath dir) (.getPath bdir))
+              locked (File. bdir "locked")
+              deadline (+ (System/currentTimeMillis) 120000)]
+          (while (and (not (.exists locked)) (< (System/currentTimeMillis) deadline))
+            (Thread/sleep 10))
+          (is (.exists locked) "the lock holder must have started")
+          (testing "while another process holds a shared lock, every attempt fails:
+                    the error is the retryable one, and nothing leaks"
+            (is (= :konserve-lmdb/environment-open-race
+                   (outcome #(connect dir)))))
+          (testing "once it lets go, a retrying open re-initialises and succeeds"
+            (let [opening (future (try (connect dir) (catch Exception e e)))]
+              (Thread/sleep 50)
+              (.createNewFile (File. bdir "release"))
+              (let [store (deref opening 60000 ::timeout)]
+                (is (instance? konserve_lmdb.store.LMDBStore store) (pr-str store))
+                (when (instance? konserve_lmdb.store.LMDBStore store)
+                  (try
+                    (k/assoc store :k 1 {:sync? true :expected-revision k/absent})
+                    (is (= 1 (k/get store :k nil {:sync? true})))
+                    (finally (s/release-store store)))))))
+          (is (= {:released true} (deref holder 130000 ::timeout))))))))

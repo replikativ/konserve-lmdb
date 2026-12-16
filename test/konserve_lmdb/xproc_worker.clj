@@ -8,20 +8,28 @@
   (:import [java.io File]
            [java.lang ProcessHandle]))
 
-(def ^:private barrier-timeout-ms 60000)
+(def ^:private barrier-timeout-ms 120000)
 
 (defn- barrier!
   "Wait until `parties` workers have arrived at `tag` in directory `dir`, each
-   marking its arrival with a file. Throws after `barrier-timeout-ms`, so a
-   worker that died before arriving cannot hang the others."
+   marking its arrival with a file.
+
+   A worker that gives up -- after `barrier-timeout-ms` -- leaves an `abort` file,
+   and every barrier in that directory then fails at once: one slow or dead
+   partner fails the run for both, instead of the other running on alone until
+   its own timeout at the next barrier."
   [^String dir ^String tag parties]
   (let [d (File. dir)
         prefix (str tag "-")
+        abort (File. d "abort")
         deadline (+ (System/currentTimeMillis) barrier-timeout-ms)]
     (.createNewFile (File. d (str prefix (.pid (ProcessHandle/current)))))
     (loop []
       (when (< (count (filter #(.startsWith ^String % prefix) (.list d))) parties)
+        (when (.exists abort)
+          (throw (ex-info "partner aborted" {:type :partner-aborted :tag tag})))
         (when (> (System/currentTimeMillis) deadline)
+          (.createNewFile abort)
           (throw (ex-info "barrier timed out" {:type :barrier-timeout :tag tag})))
         (Thread/onSpinWait)
         (recur)))))
@@ -80,19 +88,39 @@
                {:key-format (:key-format store)
                 :domain (k/conditional-write-domain store)
                 :outcome o}))
+;; `hold-lock <path> <barrier-dir>`: hold a SHARED fcntl lock on byte 0 of
+    ;; the environment's lock file -- what an LMDB opener that lost the race for
+    ;; the exclusive lock holds -- until the parent creates `release`.
+    "hold-lock" (let [[bdir] args
+                      raf (java.io.RandomAccessFile. (File. ^String path "lock.mdb") "rw")
+                      lock (.lock (.getChannel raf) 0 1 true)
+                      release (File. ^String bdir "release")
+                      deadline (+ (System/currentTimeMillis) barrier-timeout-ms)]
+                  (.createNewFile (File. ^String bdir "locked"))
+                  (while (and (not (.exists release)) (< (System/currentTimeMillis) deadline))
+                    (Thread/sleep 5))
+                  (.release lock)
+                  (.close raf)
+                  {:released true})
     ;; `first-open <base> <rounds> <parties> <barrier-dir> <id>`: for each round,
     ;; meet the other workers, then be among the FIRST to open a fresh directory
     ;; and create-only `:head` in it. The parent never opens these before.
     "first-open" (let [[rounds parties bdir id] args]
                    (vec
                     (for [r (range (Long/parseLong rounds))]
-                      (let [_ (barrier! bdir (str "round" r) (Long/parseLong parties))
-                            store (s/connect-store (str path "/" r))]
+                      (do
+                        (barrier! bdir (str "round" r) (Long/parseLong parties))
+                        ;; An error in one round is that round's result, so both
+                        ;; workers still meet at the next barrier.
                         (try
-                          {:outcome (outcome #(k/assoc store :head id
-                                                       {:sync? true :expected-revision k/absent}))
-                           :key-format (:key-format store)}
-                          (finally (s/release-store store)))))))))
+                          (let [store (s/connect-store (str path "/" r))]
+                            (try
+                              {:outcome (outcome #(k/assoc store :head id
+                                                           {:sync? true :expected-revision k/absent}))
+                               :key-format (:key-format store)}
+                              (finally (s/release-store store))))
+                          (catch Exception e
+                            {:error (or (:type (ex-data e)) (str e))}))))))))
 
 (defn -main
   "Print one EDN value: the result of `op`. See `run` for the operations."
