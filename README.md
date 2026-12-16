@@ -122,6 +122,41 @@ For API usage (assoc, get, multi-assoc, keys, etc.), see the [konserve documenta
 - **Lock-free operations**: LMDB provides MVCC, no application-level locking needed
 - **Multi-key operations**: Atomic bulk operations supported
 - **Efficient key enumeration**: `keys` uses metadata-only decoding for GC efficiency
+- **Conditional writes**: `:expected-revision` on `assoc`/`assoc-in`/`update-in`, see below
+
+#### Conditional writes (`:expected-revision`)
+
+The store implements konserve's `PConditionalWrite` and `PSelfConditionalWrite`:
+the revision comparison runs inside the same LMDB write transaction as the read it
+compares and the put it guards.
+
+```clojure
+(let [[v rev] (k/get store :head nil {:sync? true :with-revision? true})]
+  ;; refused with :konserve/revision-mismatch if anyone wrote :head since
+  (k/assoc store :head (next-head v) {:sync? true :expected-revision rev}))
+
+(k/assoc store :head init {:sync? true :expected-revision k/absent}) ; create only
+```
+
+- **Domain `:machine`.** LMDB's writer lock lives in its lock file, so the fence
+  holds against every process that opens the environment on this host. It does
+  not reach further: LMDB on a network filesystem is unsupported (see below), and
+  with `MDB_NOLOCK` there is no writer lock at all, so such a store reports no
+  domain and konserve refuses `:expected-revision`.
+- **The revision** is konserve's opaque token in the key's metadata, minted fresh
+  by every konserve write (`assoc`, `update-in`, `bassoc`, `multi-assoc`) whether
+  conditional or not, so an unconditional write moves it too. Tokens never repeat,
+  including after a delete and re-create.
+- **Keys with no revision** -- written by a konserve-lmdb that predates conditional
+  writes, or through the Direct API -- cannot be fenced on: `k/revision` raises
+  `:konserve/revision-unavailable`, as does a conditional write. One ordinary
+  konserve write mints a revision. `k/absent` is still refused, since the key exists.
+- **The Direct API does not participate.** `put`/`multi-put`/`del` write no
+  metadata, so they cannot be fenced; a Direct-API write over a key strands any
+  revision a fenced writer holds, which is then refused rather than accepted.
+- **A copy of the environment** (a `konserve-lmdb.fork` clone, `compact!`, a backup)
+  carries revisions verbatim. From then on the two are independent stores: each
+  fences only its own writers.
 
 ### Direct API (Maximum Performance)
 
@@ -842,6 +877,7 @@ The store implements all standard konserve protocols:
 - `PBatchDelete` - non-atomic batch deletion in bounded write transactions (`k/batch-dissoc`, used by `sweep!`)
 - `PMultiKeyEDNValueStore` - multi-get, multi-assoc, multi-dissoc
 - `PLockFreeStore` - indicates MVCC-based concurrency
+- `PConditionalWrite`, `PSelfConditionalWrite` - `:expected-revision`, domain `:machine`
 
 ## Experimental namespaces
 

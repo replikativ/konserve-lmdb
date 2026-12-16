@@ -216,6 +216,10 @@ the fork namespace only manages datasets, not store lifecycles.
 - **The origin of a live fork cannot be destroyed** until the fork is destroyed —
   ZFS keeps the shared blocks alive. `destroy!` on the origin will fail while a
   clone of it exists.
+- **Conditional-write revisions are copied, not shared.** Every key keeps the
+  revision it had at the snapshot, so a token read before the fork matches on both
+  sides until each side writes the key. After that the two are independent
+  stores: a fenced write on one neither sees nor blocks writers on the other.
 - **Reclaiming space is separate.** A fork shares blocks; deleting data inside
   either copy frees pages for reuse but never shrinks the file. Use
   `konserve-lmdb.store/compact!` for that.
