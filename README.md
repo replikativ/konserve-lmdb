@@ -159,9 +159,10 @@ compares and the put it guards.
 - **Keys with no revision** -- written by a konserve-lmdb that predates conditional
   writes, or through the Direct API, or whose stored `:revision` is not a token
   konserve mints (a non-blank string) -- cannot be fenced on: `k/revision` raises
-  `:konserve/revision-unavailable`, as do a revision-bearing get and a conditional
-  write, and create-only
-  (`k/absent`) is refused because the key exists. One ordinary konserve write
+  `:konserve/revision-unavailable`, as does a conditional write, and create-only
+  (`k/absent`) is refused because the key exists. A revision-bearing get returns
+  `[value nil]` for a konserve value without a usable revision, and raises
+  `:konserve/revision-unavailable` for bytes that are not a konserve value. One ordinary konserve write
   mints a revision -- except over Direct-API bytes that are not a konserve value,
   where the write fails decoding the old value; delete the key (`k/dissoc`) first.
 - **The Direct API does not participate, and on an UNVERSIONED store only.**
