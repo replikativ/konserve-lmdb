@@ -139,21 +139,34 @@ compares and the put it guards.
 ```
 
 - **Domain `:machine`.** LMDB's writer lock lives in its lock file, so the fence
-  holds against every process that opens the environment on this host. It does
-  not reach further: LMDB on a network filesystem is unsupported (see below), and
-  with `MDB_NOLOCK` there is no writer lock at all, so such a store reports no
-  domain and konserve refuses `:expected-revision`.
-- **The revision** is konserve's opaque token in the key's metadata, minted fresh
-  by every konserve write (`assoc`, `update-in`, `bassoc`, `multi-assoc`) whether
-  conditional or not, so an unconditional write moves it too. Tokens never repeat,
-  including after a delete and re-create.
+  holds against every process that opens the environment on this host -- one
+  handle per process (see Thread Safety below). It does not reach further: LMDB on
+  a network filesystem is unsupported (see below), and with `MDB_NOLOCK` there is
+  no writer lock at all, so such a store reports no domain and refuses
+  `:expected-revision` and revision-bearing reads (`:with-revision?`, `k/revision`).
+- **Any token other than the stored revision or `k/absent` is refused** --
+  including `false` -- and refused before anything is written or any update
+  function runs.
+- **The revision** is konserve's opaque token in the key's metadata: a random UUID
+  prefix chosen once per JVM plus a counter, so tokens do not repeat in practice,
+  including after a delete and re-create. Every konserve write (`assoc`,
+  `update-in`, `bassoc`, `multi-assoc`) mints a new one, conditional or not, so an
+  unconditional write moves it too -- unless the caller's own metadata function
+  overwrites `:revision`, which konserve currently applies after minting and this
+  store does not undo. Do not put `:revision` in a metadata function.
 - **Keys with no revision** -- written by a konserve-lmdb that predates conditional
   writes, or through the Direct API -- cannot be fenced on: `k/revision` raises
-  `:konserve/revision-unavailable`, as does a conditional write. One ordinary
-  konserve write mints a revision. `k/absent` is still refused, since the key exists.
-- **The Direct API does not participate.** `put`/`multi-put`/`del` write no
-  metadata, so they cannot be fenced; a Direct-API write over a key strands any
-  revision a fenced writer holds, which is then refused rather than accepted.
+  `:konserve/revision-unavailable`, as does a conditional write, and create-only
+  (`k/absent`) is refused because the key exists. One ordinary konserve write
+  mints a revision -- except over Direct-API bytes that are not a konserve value,
+  where the write fails decoding the old value; delete the key (`k/dissoc`) first.
+- **The Direct API does not participate, and on an UNVERSIONED store only.**
+  `put`/`multi-put`/`del` write no metadata, so they cannot be fenced; a
+  Direct-API write over a key strands any revision a fenced writer holds, which is
+  then refused rather than accepted. On a VERSIONED store, mixing the Direct API
+  with konserve writes on one key is unsupported and fencing gives no guarantee
+  there: a Direct-API `put` lands below every version and does not change what a
+  konserve read or revision sees.
 - **A copy of the environment** (a `konserve-lmdb.fork` clone, `compact!`, a backup)
   carries revisions verbatim. From then on the two are independent stores: each
   fences only its own writers.
@@ -658,6 +671,12 @@ While `MDB_WRITEMAP` is faster, it has risks:
 - Use only when performance is critical and you have good backups
 
 #### Thread Safety
+
+Open an environment ONCE per process and share that store across all threads.
+LMDB forbids opening the same environment twice in one process: the second open can
+re-initialises the lock file under the first, and closing either releases locks
+the other relies on -- which also undoes the cross-process writer exclusion that
+conditional writes rest on.
 
 LMDB environments are thread-safe. You can share a single store across all threads. However:
 - Write transactions are serialized (one at a time)
