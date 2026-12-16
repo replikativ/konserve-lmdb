@@ -674,7 +674,7 @@ While `MDB_WRITEMAP` is faster, it has risks:
 
 Open an environment ONCE per process and share that store across all threads.
 LMDB forbids opening the same environment twice in one process: the second open can
-re-initialises the lock file under the first, and closing either releases locks
+re-initialise the lock file under the first, and closing either releases locks
 the other relies on -- which also undoes the cross-process writer exclusion that
 conditional writes rest on.
 
