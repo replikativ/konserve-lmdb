@@ -565,7 +565,6 @@
                   (is (= 1 (count (k/keys store {:sync? true}))))
                   (finally (s/release-store store)))))))))))
 
-
 (deftest ^:slow emptied-legacy-store-test
   (testing "the review's sequence across two PROCESSES: A opens a legacy v1 store
             and deletes its last key; B opens the now-empty environment, which
