@@ -94,10 +94,10 @@
    not hang the suite."
   [& args]
   (let [p (-> (ProcessBuilder. ^java.util.List
-                               (into ["java" "--enable-native-access=ALL-UNNAMED"
-                                      "-cp" (System/getProperty "java.class.path")
-                                      "clojure.main" "-m" "konserve-lmdb.xproc-worker"]
-                                     args))
+               (into ["java" "--enable-native-access=ALL-UNNAMED"
+                      "-cp" (System/getProperty "java.class.path")
+                      "clojure.main" "-m" "konserve-lmdb.xproc-worker"]
+                     args))
               (.redirectErrorStream true)
               (.start))
         out (future (slurp (.getInputStream p)))]
