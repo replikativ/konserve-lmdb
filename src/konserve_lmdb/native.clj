@@ -873,18 +873,24 @@
     (System/arraycopy k 0 out 0 n)
     out))
 
+(defn empty-in-txn?
+  "Is the database empty, as `txn` (read or write) sees it? A cursor step to the
+   first entry, so O(1)."
+  [txn]
+  (with-cursor [cur txn]
+    (with-cursor-scope [ar kv dv]
+      (let [rc (mdb-cursor-get cur kv dv MDB_FIRST)]
+        (cond
+          (zero? rc)          false
+          (= rc MDB_NOTFOUND) true
+          :else               (do (check-rc rc "mdb_cursor_get") true))))))
+
 (defn empty-db?
   "Is the database empty? A cursor step to the first entry, so this is O(1)
    rather than the O(n) `lmdb-keys` would cost to answer the same question."
   [env]
   (with-read-txn [txn env]
-    (with-cursor [cur txn]
-      (with-cursor-scope [ar kv dv]
-        (let [rc (mdb-cursor-get cur kv dv MDB_FIRST)]
-          (cond
-            (zero? rc)          false
-            (= rc MDB_NOTFOUND) true
-            :else               (do (check-rc rc "mdb_cursor_get") true)))))))
+    (empty-in-txn? txn)))
 
 (defn get-in-txn
   "Get value within a transaction (read or write). Returns byte array or nil."
@@ -897,6 +903,25 @@
         (let [rc (mdb-get txn-ptr dbi key-val data-val)]
           (cond
             (zero? rc) (read-mdb-val data-val)
+            (= rc MDB_NOTFOUND) nil
+            :else (check-rc rc "mdb_get")))))))
+
+(defn entry-in-txn
+  "The bytes stored at `key-bytes` as `txn` (read or write) sees them: nil when
+   the key is ABSENT, and an EMPTY array for a zero-length value.
+
+   `get-in-txn` answers nil for both, because `read-mdb-val` drops a zero-length
+   value. That is fine for a read and wrong for a presence decision: a
+   create-only write took the empty value for absence and overwrote it. This
+   decides on `mdb_get`'s return code instead."
+  ^bytes [{:keys [env txn-ptr]} ^bytes key-bytes]
+  (let [{:keys [dbi]} env]
+    (with-open [scratch (Arena/ofConfined)]
+      (with-pooled-vals env [key-val data-val]
+        (fill-mdb-val scratch key-val key-bytes)
+        (let [rc (mdb-get txn-ptr dbi key-val data-val)]
+          (cond
+            (zero? rc) (or (read-mdb-val data-val) (byte-array 0))
             (= rc MDB_NOTFOUND) nil
             :else (check-rc rc "mdb_get")))))))
 

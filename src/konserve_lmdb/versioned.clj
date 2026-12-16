@@ -211,6 +211,31 @@
   [env k]
   (first (group-scan env k (kk/group-upper-bound k) 1 true)))
 
+(defn latest-in-txn
+  "`[store-key-bytes value-bytes]` for the newest entry of `k`'s group, read
+   THROUGH `txn` (read or write) rather than a transaction of its own, or nil.
+
+   The newest entry may be a tombstone -- `value-bytes` is then EMPTY -- and may
+   be the slot-less mode-A entry, which is where a Direct-API `put` lands.
+   Callers that want only a live value check `tombstone?`."
+  [txn k]
+  (let [prefix (kk/group-prefix k)
+        upper (kk/group-upper-bound k)]
+    (n/with-cursor [cur txn]
+      (n/with-cursor-scope [ar kv dv]
+        ;; Seek to just past the group and step back once: the newest version
+        ;; is the last entry below `upper`. Same dance as a reverse scan-chunk.
+        (let [found (if (n/cursor-get! cur ar kv dv n/MDB_SET_RANGE upper)
+                      (n/cursor-get! cur ar kv dv n/MDB_PREV nil)
+                      (n/cursor-get! cur ar kv dv n/MDB_LAST nil))]
+          (when found
+            (let [kb (n/read-mdb-val kv)]
+              ;; Below the group prefix means the group is empty and we have
+              ;; stepped into the previous key's versions.
+              (when (and (>= (n/ubcmp kb prefix) 0)
+                         (< (n/ubcmp kb upper) 0))
+                [kb (or (n/read-mdb-val dv) tombstone)]))))))))
+
 (defn live-in-txn?
   "Whether `k` has a live -- present, not tombstoned -- newest version, read
    THROUGH `txn` rather than through a transaction of its own.
@@ -228,23 +253,9 @@
    the tombstones this same batch has already appended -- so a key listed twice
    in one call reports honestly the second time."
   [txn k]
-  (let [prefix (kk/group-prefix k)
-        upper (kk/group-upper-bound k)]
-    (n/with-cursor [cur txn]
-      (n/with-cursor-scope [ar kv dv]
-        ;; Seek to just past the group and step back once: the newest version
-        ;; is the last entry below `upper`. Same dance as a reverse scan-chunk.
-        (let [found (if (n/cursor-get! cur ar kv dv n/MDB_SET_RANGE upper)
-                      (n/cursor-get! cur ar kv dv n/MDB_PREV nil)
-                      (n/cursor-get! cur ar kv dv n/MDB_LAST nil))]
-          (boolean
-           (when found
-             (let [kb (n/read-mdb-val kv)]
-               ;; Below the group prefix means the group is empty and we have
-               ;; stepped into the previous key's versions.
-               (and (>= (n/ubcmp kb prefix) 0)
-                    (< (n/ubcmp kb upper) 0)
-                    (not (tombstone? (n/read-mdb-val dv))))))))))))
+  (boolean
+   (when-let [[_ vb] (latest-in-txn txn k)]
+     (not (tombstone? vb)))))
 
 (defn as-of
   "The newest version of `k` at or below `pin`, or nil.
