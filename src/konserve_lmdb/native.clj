@@ -61,6 +61,7 @@
 (def ^:const MDB_WRITEMAP  0x80000)   ; Use writeable mmap - faster but less safe
 (def ^:const MDB_MAPASYNC  0x100000)  ; Async flushes with WRITEMAP
 (def ^:const MDB_NOTLS     0x200000)  ; Don't use thread-local storage
+(def ^:const MDB_NOLOCK    0x400000)  ; No lock table: caller serialises writers
 (def ^:const MDB_NORDAHEAD 0x800000)  ; Don't use read-ahead - reduces memory pressure
 (def ^:const MDB_NOTFOUND  -30798)
 (def ^:const MDB_CP_COMPACT 0x01)  ; omit free pages when copying

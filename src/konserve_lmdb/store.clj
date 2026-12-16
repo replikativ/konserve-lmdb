@@ -942,6 +942,20 @@
 
 ;;; Store record
 
+(defn- entry-exists-in-txn?
+  "Whether `key` holds an entry, for a conditional write that already decoded
+   `old-data` from it inside write transaction `txn`.
+
+   `old-data` alone cannot say: a Direct-API value can decode to nil, or to
+   something with no `:meta`, and still be there. Only consulted when it is nil,
+   and only on the conditional path, so ordinary writes pay nothing. In versioned
+   mode `old-data` came from `current-value-bytes`, which already reads a
+   tombstone as absence, and a nil there is the answer."
+  [store txn ^bytes key-bytes old-data]
+  (or (some? old-data)
+      (and (not (:versioned? store))
+           (some? (n/get-in-txn txn key-bytes)))))
+
 (defn- check-expected-revision!
   "Reject the write unless the stored revision is the one the caller expects.
 
@@ -950,26 +964,31 @@
    LMDB serialises write transactions across every process using the environment,
    so the comparison and the put are one step at `:machine` reach.
 
-   `old-meta` is nil when the key does not exist, which is what
-   `konserve.core/absent` requires."
-  [key expected-revision old-meta]
+   `exists?` says whether the key holds ANY entry, and is passed separately from
+   `old-meta` because the two disagree on a Direct-API value: `store/put` writes
+   bytes with no konserve wrapper, so there is no metadata to read -- and
+   inferring absence from that let `konserve.core/absent` overwrite a value that
+   was there. A key that exists but carries no revision (a Direct-API value, or
+   one written before konserve recorded revisions) cannot be fenced against and
+   is refused."
+  [key expected-revision exists? old-meta]
   (let [actual (:revision old-meta)]
     (cond
       (= kd/absent expected-revision)
-      (when (some? old-meta)
+      (when exists?
         (throw (ex-info "Conditional write rejected: the key already exists."
                         {:type :konserve/revision-mismatch
                          :key key :expected expected-revision :actual actual})))
 
-      (nil? old-meta)
+      (not exists?)
       (throw (ex-info "Conditional write rejected: the key does not exist."
                       {:type :konserve/revision-mismatch
-                       :key key :expected expected-revision :actual nil}))
+                       :key key :expected expected-revision :actual kd/absent}))
 
       (nil? actual)
       (throw (ex-info (str "This key has no revision: it was written before konserve recorded "
-                           "them, so there is nothing to fence against. Write it once "
-                           "unconditionally to mint one.")
+                           "them, or through the Direct API, so there is nothing to fence "
+                           "against. Write it once with konserve to mint one.")
                       {:type :konserve/revision-unavailable :key key}))
 
       (not= actual expected-revision)
@@ -992,7 +1011,13 @@
   ;; writer is serialised across processes on this host — but a memory-mapped file
   ;; reaches no further than the host, and LMDB is explicitly unsafe on a network
   ;; filesystem.
-  (-conditional-write-domain [_] :machine)
+  ;;
+  ;; nil under MDB_NOLOCK. That flag removes the lock table, so LMDB no longer
+  ;; serialises writers at all -- not across processes, and, since this store is
+  ;; lock-free, not across threads either. Claiming a domain there would be the
+  ;; precise failure the protocol exists to prevent; nil makes konserve refuse
+  ;; `:expected-revision` instead.
+  (-conditional-write-domain [this] (when-not (:nolock? this) :machine))
   (-revision [this key opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
@@ -1001,8 +1026,9 @@
                      (if-let [r (:revision m)]
                        r
                        (throw (ex-info (str "This key has no revision: it was written before "
-                                            "konserve recorded them, so there is nothing to fence "
-                                            "against. Write it once unconditionally to mint one.")
+                                            "konserve recorded them, or through the Direct API, so "
+                                            "there is nothing to fence against. Write it once with "
+                                            "konserve to mint one.")
                                        {:type :konserve/revision-unavailable :key key}))))
                    kd/absent))))
 
@@ -1049,7 +1075,12 @@
                            ;; will fence on. Two reads could straddle another
                            ;; writer's commit and pair a value with a revision that
                            ;; never belonged to it.
-                           [v (:revision (:meta (store-decode this (current-value-bytes this key))))]
+                           ;; So the revision comes from `data-bytes`, the copy the
+                           ;; value was decoded from. Re-reading the key here was
+                           ;; exactly that second read: under a concurrent writer it
+                           ;; paired a value with a later write's revision, and a
+                           ;; fenced write derived from that value then passed.
+                           [v (:revision (store-decode-meta this data-bytes (nav-ctx this)))]
                            v)))
                      (if (:with-revision? opts) [not-found kd/absent] not-found))))))
 
@@ -1072,7 +1103,8 @@
                            ;; meta-up-fn is (partial meta-update key :edn) which takes [old]
                            new-meta (if meta-up-fn (meta-up-fn old-meta) old-meta)
                            _ (when-let [er (:expected-revision opts)]
-                               (check-expected-revision! key er old-meta))
+                               (check-expected-revision!
+                                key er (entry-exists-in-txn? this txn key-bytes old-data) old-meta))
                            new-value (if (seq path)
                                        (assoc-in old-value path val)
                                        val)
@@ -1114,7 +1146,8 @@
                            ;; checking after it has already run breaks that however
                            ;; correct the rejection is — the contract catches it.
                            _ (when-let [er (:expected-revision opts)]
-                               (check-expected-revision! key er old-meta))
+                               (check-expected-revision!
+                                key er (entry-exists-in-txn? this txn key-bytes old-data) old-meta))
                            target-val (if (seq path)
                                         (get-in old-value path)
                                         old-value)
@@ -1652,7 +1685,11 @@
             ;; Built once and shared, because a context describes the OPTIONS
             ;; rather than any document -- see `nav-ctx`. Delayed so a store
             ;; that never navigates never pays for it.
-            (assoc store :nav-ctx (delay (nav/context (boring-opts store))))))
+            (assoc store
+                   :nav-ctx (delay (nav/context (boring-opts store)))
+                   ;; See `-conditional-write-domain`: without LMDB's lock
+                   ;; table there is no writer exclusion to fence with.
+                   :nolock? (not (zero? (bit-and (long flags) n/MDB_NOLOCK))))))
         (catch Throwable t
           (n/close-env env)
           (throw t))))))
