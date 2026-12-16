@@ -599,10 +599,18 @@
           (while (and (not (.exists locked)) (< (System/currentTimeMillis) deadline))
             (Thread/sleep 10))
           (is (.exists locked) "the lock holder must have started")
-          (testing "while another process holds a shared lock, every attempt fails:
-                    the error is the retryable one, and nothing leaks"
-            (is (= :konserve-lmdb/environment-open-race
-                   (outcome #(connect dir)))))
+          ;; Whether a close destroys the lock file's mutexes depends on how
+          ;; liblmdb was built (0.9.31 on glibc does; Debian's liblmdb0 on CI
+          ;; does not). Where it does not, the open simply succeeds and there
+          ;; is no race to surface; the rest of the test still holds.
+          (testing "while another process holds a shared lock, an open either
+                    succeeds (this liblmdb keeps its mutexes) or fails with the
+                    retryable error -- never a bare EINVAL -- and nothing leaks"
+            (let [r (try (connect dir) (catch clojure.lang.ExceptionInfo e e))]
+              (if (instance? konserve_lmdb.store.LMDBStore r)
+                (s/release-store r)
+                (is (= :konserve-lmdb/environment-open-race (:type (ex-data r)))
+                    (pr-str r)))))
           (testing "once it lets go, a retrying open re-initialises and succeeds"
             (let [opening (future (try (connect dir) (catch Exception e e)))]
               (Thread/sleep 50)
