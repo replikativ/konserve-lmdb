@@ -20,6 +20,7 @@
             [boring.mmap :as bmm]
             [superv.async :refer [go-try-]])
   (:import [java.io File]
+           [java.nio.file Files LinkOption]
            [java.lang.foreign MemorySegment]
            [java.nio.charset StandardCharsets]
            [org.replikativ.boring BufferSource ByteSource Reader]
@@ -2804,14 +2805,39 @@
   [^LMDBStore store ^String path]
   (n/compact-to! (:env store) path))
 
+(defn- store-present? [^String path]
+  ;; A failed open can leave a directory and a sparse lock table.
+  (let [data (File. path "data.mdb")]
+    (and (.isFile data) (pos? (.length data)))))
+
 (defn delete-store
-  "Delete an LMDB store and all its data."
+  "Delete a dedicated, offline LMDB directory. Stop all other processes first."
   [^String path]
-  (let [dir (File. path)]
-    (when (.exists dir)
-      (doseq [^File f (.listFiles dir)]
-        (.delete f))
-      (.delete dir))))
+  (let [dir (File. path)
+        root (.toPath dir)
+        data (.resolve root "data.mdb")
+        lock (.resolve root "lock.mdb")]
+    (when-not (Files/notExists root (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+      (when (or (Files/isSymbolicLink root)
+                (not (store-present? path))
+                (not-every? (fn [^File file]
+                              (and (contains? #{"data.mdb" "lock.mdb"} (.getName file))
+                                   (.isFile file)
+                                   (not (Files/isSymbolicLink (.toPath file)))))
+                            (or (.listFiles dir) [dir])))
+        (throw (ex-info "Expected a dedicated LMDB directory"
+                        {:type :konserve-lmdb/unsafe-delete :path path})))
+      (n/with-offline-env path
+        (fn [env]
+          (when-not (= current-format-version
+                       (some-> (n/lmdb-get env format-marker-key) boring/decode :format-version))
+            (throw (ex-info "Cannot verify the Konserve format of this database"
+                            {:type :konserve-lmdb/unsafe-delete :path path}))))
+        (fn []
+          (Files/deleteIfExists lock)
+          (Files/delete data)
+          (Files/delete root)
+          true)))))
 
 ;; =============================================================================
 ;; Multimethod Registration for konserve.store dispatch
@@ -2828,7 +2854,7 @@
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
                ;; Check if store exists
-               (when-not (.exists (clojure.java.io/file path))
+               (when-not (store-present? path)
                  (throw (ex-info (str "LMDB store does not exist at path: " path)
                                  {:path path :config config})))
                (connect-store path (store-options config)))))
@@ -2847,8 +2873,7 @@
   [{:keys [path] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               ;; LMDB store exists if the directory exists
-               (.exists (clojure.java.io/file path)))))
+               (store-present? path))))
 
 (defmethod store/-delete-store :lmdb
   [{:keys [path] :as config} opts]

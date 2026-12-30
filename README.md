@@ -720,7 +720,7 @@ re-initialise the lock file under the first, and closing either releases locks
 the other relies on -- which also undoes the cross-process writer exclusion that
 conditional writes rest on.
 
-A second locked open of the same canonical lock path through this library
+A second open (including `MDB_NOLOCK`) of the same canonical lock path through this library
 raises `:konserve-lmdb/already-open`. Avoid hard links, bind mount aliases
 and independent bindings to the same environment in one process.
 
@@ -893,15 +893,27 @@ evidence of.
 ### Store Management
 
 **Multimethod API (konserve.core)**:
-- `(k/create-store config)` - Create/open an LMDB store via multimethod dispatch
-- `(k/connect-store config)` - Connect to existing LMDB store (same as create for LMDB)
-- `(k/store-exists? config)` - Check if store directory exists
+- `(k/create-store config)` - Create an LMDB store at a new path
+- `(k/connect-store config)` - Connect to an existing LMDB store
+- `(k/store-exists? config)` - Check for a nonempty `data.mdb` file
 - `(k/delete-store config)` - Delete store and all data
 
 **Direct API (konserve-lmdb.store)**:
 - `(lmdb/connect-store path & opts)` - Create/open an LMDB store directly
 - `(lmdb/release-store store)` - Close the store
 - `(lmdb/delete-store path)` - Delete store and all data
+
+**Deletion is offline maintenance.** Release the store and stop other processes
+using the directory first. Deletion excludes opens through this library in the
+same JVM. It requires a dedicated directory containing a current Konserve
+format marker inside `data.mdb` and, optionally, `lock.mdb`. Extra entries,
+symbolic links at the store or file level, and unmarked legacy databases
+require manual inspection. Filesystem errors propagate. Deleting multiple
+files is not atomic.
+
+After a failed create, a directory or lock file alone no longer counts as a
+store. Inspect any leftovers before retrying. The direct `lmdb/connect-store`
+can initialize a directory you have verified is safe to reuse.
 
 ### Direct API (High Performance)
 

@@ -6,6 +6,7 @@
             [konserve.store :as store]
             [konserve.utils :as utils]
             [konserve-lmdb.store :as s]
+            [konserve-lmdb.native :as n]
             [konserve-lmdb.buffer :as buf]
             [boring.core :as boring])
   (:import [java.io File]
@@ -346,3 +347,46 @@
           (is (= 42 (k/get st :example nil opts)))
           (finally (store/release-store spec st opts))))
       (finally (store/delete-store spec opts)))))
+
+(deftest dedicated-store-lifecycle
+  (let [path (str *test-path* "/offline")
+        spec {:backend :lmdb :id (UUID/randomUUID) :path path}
+        opts {:sync? true}
+        dir (File. path)
+        lock (File. dir "lock.mdb")
+        data (File. dir "data.mdb")
+        unrelated (File. dir "notes")]
+    (try
+      (.mkdir dir)
+      (spit lock "")
+      (is (false? (store/store-exists? spec opts)))
+      (is (thrown? Exception (store/connect-store spec opts)))
+      (is (not (.exists data)))
+      (is (thrown? Exception (s/delete-store path)))
+      (.delete lock)
+      (spit data "unrelated")
+      (is (thrown? Exception (s/delete-store path)))
+      (is (= "unrelated" (slurp data)))
+      (.delete data)
+      ;; A valid LMDB from another application is not ours to delete.
+      (n/close-env (n/open-env path))
+      (is (thrown? Exception (s/delete-store path)))
+      (is (.exists data))
+      (.delete data)
+      (.delete lock)
+      (doseq [flags [0 n/MDB_NOLOCK]]
+        (let [st (s/connect-store path :flags flags)]
+          (try
+            (is (store/store-exists? spec opts))
+            (is (thrown? Exception (s/delete-store path)))
+            (is (.exists data))
+            (finally (s/release-store st)))))
+      (spit unrelated "keep")
+      (is (thrown? Exception (s/delete-store path)))
+      (is (= "keep" (slurp unrelated)))
+      (is (.exists data))
+      (.delete unrelated)
+      (is (s/delete-store path))
+      (is (not (.exists dir)))
+      (is (nil? (s/delete-store path)))
+      (finally (delete-dir dir)))))

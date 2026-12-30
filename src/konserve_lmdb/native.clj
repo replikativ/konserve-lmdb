@@ -370,7 +370,9 @@
 ;; queues every acquisition. Two atomics cost nothing against a native transaction.
 (defrecord LMDBEnv [env-ptr dbi arena mdb-val-pool ptr-pool closed? in-flight])
 
-(def ^:const +pool-max-size+ 64)
+;; Arena allocations live until close. Recycle ALL of them, so repeated
+;; bursts reuse the high-water mark rather than leaking every excess holder.
+;; ConcurrentLinkedDeque.size also traverses the queue on every return.
 
 (defn env-closed?
   "Has this env been closed? Ops on a closed env throw rather than call into freed memory."
@@ -421,10 +423,8 @@
       (mem/alloc-instance MDB_val arena)))
 
 (defn- return-pooled-mdb-val
-  "Return MDB_val to env's pool if not full."
   [{:keys [^ConcurrentLinkedDeque mdb-val-pool]} mdb-val]
-  (when (< (.size mdb-val-pool) +pool-max-size+)
-    (.offer mdb-val-pool mdb-val)))
+  (.offer mdb-val-pool mdb-val))
 
 (defn- get-pooled-ptr
   "Get a pointer holder from env's pool or allocate new."
@@ -433,10 +433,8 @@
       (mem/alloc-instance ::mem/pointer arena)))
 
 (defn- return-pooled-ptr
-  "Return pointer to env's pool if not full."
   [{:keys [^ConcurrentLinkedDeque ptr-pool]} ptr]
-  (when (< (.size ptr-pool) +pool-max-size+)
-    (.offer ptr-pool ptr)))
+  (.offer ptr-pool ptr))
 
 ;;; Read Transaction for Zero-Copy Access
 
@@ -633,6 +631,18 @@
 
 (defonce ^:private open-locks (atom #{}))
 
+(defn- claim-path! [^String path flags]
+  ;; Closing ANY descriptor for this inode drops this process's POSIX locks.
+  ;; Claim the path before opening a reservation fd, and exclude deletion
+  ;; even when the caller manages its own locking with MDB_NOLOCK.
+  (let [file (.getCanonicalFile (if (zero? (bit-and flags MDB_NOSUBDIR))
+                                  (java.io.File. path "lock.mdb")
+                                  (java.io.File. (str path "-lock"))))]
+    (when (contains? (first (swap-vals! open-locks conj file)) file)
+      (throw (ex-info "Share one LMDB environment per process"
+                      {:type :konserve-lmdb/already-open :path path})))
+    file))
+
 (defn open-env
   "Open an LMDB environment. Returns LMDBEnv record.
 
@@ -667,23 +677,15 @@
   ;; transaction instead of the thread, which is what a thread-pooled caller needs.
   ;; Each transaction must still complete on one thread. Never park a go block
   ;; while holding a transaction or its confined memory segments.
-  (let [flags (bit-or flags MDB_NOTLS)]
-    (if (pos? (bit-and flags MDB_NOLOCK))
-      (open-with-retry path map-size flags)
-      ;; Closing ANY descriptor for this inode drops this process's POSIX
-      ;; locks. Claim the canonical path before opening a reservation fd.
-      (let [file (.getCanonicalFile (if (zero? (bit-and flags MDB_NOSUBDIR))
-                                      (java.io.File. ^String path "lock.mdb")
-                                      (java.io.File. (str path "-lock"))))]
-        (when (contains? (first (swap-vals! open-locks conj file)) file)
-          (throw (ex-info "Share one LMDB environment per process"
-                          {:type :konserve-lmdb/already-open :path path})))
-        (try
-          (lock-file/reserve! file (pos? (bit-and flags MDB_RDONLY)))
-          (assoc (open-with-retry path map-size flags) :lock-file file)
-          (catch Throwable t
-            (swap! open-locks disj file)
-            (throw t)))))))
+  (let [flags (bit-or flags MDB_NOTLS)
+        file (claim-path! path flags)]
+    (try
+      (when (zero? (bit-and flags MDB_NOLOCK))
+        (lock-file/reserve! file (pos? (bit-and flags MDB_RDONLY))))
+      (assoc (open-with-retry path map-size flags) :lock-file file)
+      (catch Throwable t
+        (swap! open-locks disj file)
+        (throw t)))))
 
 (defn close-env
   "Close an LMDB environment. IDEMPOTENT, and it DRAINS in-flight operations first.
@@ -713,6 +715,18 @@
     ;; bonus that a stale pooled segment becomes IllegalStateException rather
     ;; than undefined behaviour.
     (when arena (.close ^Arena arena))))
+
+(defn ^:no-doc with-offline-env
+  "Exclude local opens during maintenance. Other processes must be stopped.
+   Probe the data file using LMDB itself without creating or changing a lock."
+  [path validate! f]
+  (let [file (claim-path! path 0)]
+    (try
+      (let [env (open-with-retry path 0 (bit-or MDB_NOTLS MDB_RDONLY MDB_NOLOCK))]
+        (try (validate! env)
+             (finally (close-env env))))
+      (f)
+      (finally (swap! open-locks disj file)))))
 
 (defn env-sync
   "Force sync environment to disk."
