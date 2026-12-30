@@ -103,3 +103,21 @@
              (is (= :konserve-lmdb/txn-closed (failure #(finish txn))))
              (is (= :konserve-lmdb/txn-closed (failure #(n/get-in-txn txn k))))))
          (finally (n/close-env env)))))))
+
+(deftest bursts-reuse-the-entire-native-pool
+  (trial
+   (fn [path]
+     (let [env (n/open-env path)]
+       (try
+         ;; Simulate 96 outstanding borrowers without spawning 96 threads.
+         (doseq [[borrow give-back] [[#'n/get-pooled-mdb-val #'n/return-pooled-mdb-val]
+                                     [#'n/get-pooled-ptr #'n/return-pooled-ptr]]]
+           (let [burst (fn []
+                         (let [xs (repeatedly 96 #(borrow env))
+                               held (vec xs)]
+                           (doseq [x held] (give-back env x))
+                           (set held)))
+                 first-burst (burst)]
+             (is (= 96 (count first-burst)))
+             (is (= first-burst (burst)))))
+         (finally (n/close-env env)))))))
