@@ -81,3 +81,25 @@
              (is (thrown? clojure.lang.ExceptionInfo (n/lmdb-keys env)))))
          (is (= [[1]] (mapv vec (n/lmdb-keys env))))
          (finally (n/close-env env)))))))
+
+(deftest only-owner-can-use-and-finish-a-transaction
+  (trial
+   (fn [path]
+     (let [env (n/open-env path)
+           k (byte-array [1])]
+       (try
+         (n/lmdb-put env k (byte-array [42]))
+         (doseq [[begin finish] [[n/begin-read-txn n/end-read-txn]
+                                 [n/begin-write-txn n/abort-write-txn]
+                                 [n/begin-write-txn n/commit-write-txn]]]
+           (let [txn (begin env)
+                 seg (when (:arena txn) (second (n/get-segment txn k)))]
+             (try
+               (is (= :konserve-lmdb/wrong-thread @(future (failure #(n/get-in-txn txn k)))))
+               (is (= :konserve-lmdb/wrong-thread @(future (failure #(finish txn)))))
+               (is (= [42] (vec (n/get-in-txn txn k))))
+               (finally (finish txn)))
+             (when seg (is (not (.isAlive (.scope ^java.lang.foreign.MemorySegment seg)))))
+             (is (= :konserve-lmdb/txn-closed (failure #(finish txn))))
+             (is (= :konserve-lmdb/txn-closed (failure #(n/get-in-txn txn k))))))
+         (finally (n/close-env env)))))))

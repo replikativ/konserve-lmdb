@@ -727,6 +727,8 @@ and independent bindings to the same environment in one process.
 Prefer `with-read-txn` and `with-write-txn`. Manual transactions also hold
 the environment open. Finish each exactly once on its owning thread before
 calling `close-env` there, or close will wait for that transaction indefinitely.
+Never park a core.async go block with an open transaction. A resumed block may
+run on another thread. Wrong-thread use leaves cleanup to the original owner.
 
 LMDB environments are thread-safe. You can share a single store across all threads. However:
 - Write transactions are serialized (one at a time)

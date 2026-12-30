@@ -341,7 +341,10 @@
   rc)
 
 (defn- found? [rc context]
-  (if (= rc MDB_NOTFOUND) false (zero? (check-rc rc context))))
+  (cond
+    (zero? rc) true
+    (= rc MDB_NOTFOUND) false
+    :else (check-rc rc context)))
 
 ;;; High-level API
 
@@ -460,7 +463,20 @@
          (finally
            ~@(map (fn [sym] `(return-pooled-mdb-val ~e ~sym)) syms))))))
 
-(defrecord ReadTxn [env txn-ptr arena])
+;; Only the creating thread may touch or consume a transaction. Clear the
+;; owner before entering native cleanup, even when commit itself fails.
+(defn- check-owner! [owner]
+  (let [thread @owner]
+    (when-not (identical? thread (Thread/currentThread))
+      (if thread
+        (throw (ex-info "Transaction belongs to another thread" {:type :konserve-lmdb/wrong-thread}))
+        (throw (ex-info "Transaction has already ended" {:type :konserve-lmdb/txn-closed}))))))
+
+(defn- consume! [owner]
+  (check-owner! owner)
+  (vreset! owner nil))
+
+(defrecord ReadTxn [env txn-ptr arena owner])
 
 (defn begin-read-txn
   "Begin a read-only transaction. Returns ReadTxn.
@@ -471,7 +487,7 @@
   (try
     (with-pooled-ptr [holder env]
       (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY holder) "mdb_txn_begin")
-      (->ReadTxn env (mem/read-address holder 0) (Arena/ofConfined)))
+      (->ReadTxn env (mem/read-address holder 0) (Arena/ofConfined) (volatile! (Thread/currentThread))))
     (catch Throwable t (leave! env) (throw t))))
 
 (defn end-read-txn
@@ -480,7 +496,8 @@
    Closing the txn arena AFTER the abort invalidates every zero-copy segment
    handed out during the transaction, so a retained one raises
    IllegalStateException instead of reading unmapped pages."
-  [{:keys [env txn-ptr ^Arena arena]}]
+  [{:keys [env txn-ptr ^Arena arena owner]}]
+  (consume! owner)
   (try
     (mdb-txn-abort txn-ptr)
     (finally
@@ -514,7 +531,8 @@
   "Get value as MemorySegment within a read transaction. Zero-copy.
    Returns [size segment] or nil if not found.
    WARNING: Segment only valid while transaction is open!"
-  [{:keys [env txn-ptr arena]} ^bytes key-bytes]
+  [{:keys [env txn-ptr arena owner]} ^bytes key-bytes]
+  (check-owner! owner)
   (let [{:keys [dbi]} env]
     ;; Confined arena for the KEY, finished with on return. The VALUE segment is
     ;; bound to the TRANSACTION's arena instead, since the caller reads it inside
@@ -643,9 +661,9 @@
   ;; table holds only 126 slots by default. We run on core.async's dispatch pool and on
   ;; arbitrary caller threads, so slots would be pinned by threads that never touch LMDB
   ;; again, until the process eventually hits MDB_READERS_FULL. NOTLS ties the slot to the
-  ;; transaction instead of the thread, which is what a thread-pooled caller needs — and it
-  ;; is what makes the exported zero-copy read API (with-read-txn / get-segment) safe to
-  ;; hold across a go-block park. It costs nothing.
+  ;; transaction instead of the thread, which is what a thread-pooled caller needs.
+  ;; Each transaction must still complete on one thread. Never park a go block
+  ;; while holding a transaction or its confined memory segments.
   (let [flags (bit-or flags MDB_NOTLS)]
     (if (pos? (bit-and flags MDB_NOLOCK))
       (open-with-retry path map-size flags)
@@ -701,7 +719,7 @@
 
 ;;; Write Transaction for Atomic Read-Modify-Write
 
-(defrecord WriteTxn [env txn-ptr])
+(defrecord WriteTxn [env txn-ptr owner])
 
 (defn begin-write-txn
   "Begin a write transaction. Returns WriteTxn.
@@ -712,18 +730,20 @@
   (try
     (with-pooled-ptr [holder env]
       (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
-      (->WriteTxn env (mem/read-address holder 0)))
+      (->WriteTxn env (mem/read-address holder 0) (volatile! (Thread/currentThread))))
     (catch Throwable t (leave! env) (throw t))))
 
 (defn commit-write-txn
   "Commit and close a write transaction."
-  [{:keys [env txn-ptr]}]
+  [{:keys [env txn-ptr owner]}]
+  (consume! owner)
   (try (check-rc (mdb-txn-commit txn-ptr) "mdb_txn_commit")
        (finally (leave! env))))
 
 (defn abort-write-txn
   "Abort and close a write transaction."
-  [{:keys [env txn-ptr]}]
+  [{:keys [env txn-ptr owner]}]
+  (consume! owner)
   (try (mdb-txn-abort txn-ptr)
        (finally (leave! env))))
 
@@ -760,7 +780,8 @@
 
 (defn open-cursor
   "Open a cursor on `txn` (a ReadTxn or a WriteTxn). Caller must close it."
-  [{:keys [env txn-ptr]}]
+  [{:keys [env txn-ptr owner]}]
+  (check-owner! owner)
   (let [{:keys [dbi]} env]
     (with-pooled-ptr [holder env]
       (check-rc (mdb-cursor-open txn-ptr dbi holder) "mdb_cursor_open")
@@ -978,7 +999,8 @@
 
 (defn get-in-txn
   "Get value within a transaction (read or write). Returns byte array or nil."
-  [{:keys [env txn-ptr]} ^bytes key-bytes]
+  [{:keys [env txn-ptr owner]} ^bytes key-bytes]
+  (check-owner! owner)
   (let [{:keys [dbi]} env]
     ;; Use confined arena for data - freed when scope exits
     (with-open [scratch (Arena/ofConfined)]
@@ -998,7 +1020,8 @@
    value. That is fine for a read and wrong for a presence decision: a
    create-only write took the empty value for absence and overwrote it. This
    decides on `mdb_get`'s return code instead."
-  ^bytes [{:keys [env txn-ptr]} ^bytes key-bytes]
+  ^bytes [{:keys [env txn-ptr owner]} ^bytes key-bytes]
+  (check-owner! owner)
   (let [{:keys [dbi]} env]
     (with-open [scratch (Arena/ofConfined)]
       (with-pooled-vals env [key-val data-val]
@@ -1012,7 +1035,8 @@
 (defn get-decode-in-txn
   "Get and decode value within a transaction. Zero-copy decode.
    decode-fn takes a ByteBuffer and returns the decoded value."
-  [{:keys [env txn-ptr]} ^bytes key-bytes decode-fn]
+  [{:keys [env txn-ptr owner]} ^bytes key-bytes decode-fn]
+  (check-owner! owner)
   (let [{:keys [dbi]} env]
     ;; Use confined arena for data - freed when scope exits
     (with-open [scratch (Arena/ofConfined)]
@@ -1036,7 +1060,8 @@
 
 (defn put-in-txn
   "Put a key-value pair within a write transaction."
-  [{:keys [env txn-ptr]} ^bytes key-bytes ^bytes val-bytes]
+  [{:keys [env txn-ptr owner]} ^bytes key-bytes ^bytes val-bytes]
+  (check-owner! owner)
   (let [{:keys [dbi]} env]
     ;; Use confined arena for data - freed when scope exits
     (with-open [scratch (Arena/ofConfined)]
@@ -1047,7 +1072,8 @@
 
 (defn del-in-txn
   "Delete a key within a write transaction. Returns true if key existed."
-  [{:keys [env txn-ptr]} ^bytes key-bytes]
+  [{:keys [env txn-ptr owner]} ^bytes key-bytes]
+  (check-owner! owner)
   (let [{:keys [dbi]} env]
     ;; Use confined arena for data - freed when scope exits
     (with-open [scratch (Arena/ofConfined)]
@@ -1176,14 +1202,15 @@
     (with-env-op env {})
     (with-read-txn [txn env]
       (with-open [scratch (Arena/ofConfined)]
-        (with-pooled-vals env [key-val data-val]
-          (reduce (fn [acc key-bytes]
-                    (fill-mdb-val scratch key-val key-bytes)
-                    (let [rc (mdb-get (:txn-ptr txn) dbi key-val data-val)]
-                      (if (found? rc "mdb_get")
-                        (assoc acc key-bytes (read-mdb-val data-val))
-                        acc)))
-                  {} keys-bytes))))))
+        (let [ptr (:txn-ptr txn)]
+          (with-pooled-vals env [key-val data-val]
+            (reduce (fn [acc key-bytes]
+                      (fill-mdb-val scratch key-val key-bytes)
+                      (let [rc (mdb-get ptr dbi key-val data-val)]
+                        (if (found? rc "mdb_get")
+                          (assoc acc key-bytes (read-mdb-val data-val))
+                          acc)))
+                    {} keys-bytes)))))))
 
 (defn lmdb-multi-put
   "Put multiple key-value pairs in a single transaction.
@@ -1219,11 +1246,12 @@
     {}
     (with-write-txn [txn env]
       (with-open [scratch (Arena/ofConfined)]
-        (reduce (fn [acc key-bytes]
-                  (let [key-val (make-mdb-val scratch key-bytes)
-                        rc (mdb-del (:txn-ptr txn) dbi key-val nil)]
-                    (assoc acc key-bytes (found? rc "mdb_del"))))
-                {} keys-bytes)))))
+        (let [ptr (:txn-ptr txn)]
+          (reduce (fn [acc key-bytes]
+                    (let [key-val (make-mdb-val scratch key-bytes)
+                          rc (mdb-del ptr dbi key-val nil)]
+                      (assoc acc key-bytes (found? rc "mdb_del"))))
+                  {} keys-bytes))))))
 
 (comment
   ;; Usage example
