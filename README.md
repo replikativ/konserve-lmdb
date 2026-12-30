@@ -685,6 +685,24 @@ While `MDB_WRITEMAP` is faster, it has risks:
 - Filesystem errors may crash the process instead of returning errors
 - Use only when performance is critical and you have good backups
 
+#### Running out of disk space
+
+LMDB uses a writable memory map for its lock table even on normal read-only
+opens. On a full filesystem, initializing the table can terminate the JVM
+with `SIGBUS` before LMDB can return an error. On Linux, konserve-lmdb
+reserves space for the table with `fallocate(KEEP_SIZE)` before opening
+the environment. This preserves the table contents and logical length.
+Disk or quota exhaustion during reservation raises `ExceptionInfo` with
+`:type :konserve-lmdb/lock-capacity`. Free space before retrying.
+
+Other platforms and filesystems without reservation support get a best-effort
+space check. It cannot prevent concurrent exhaustion. This protection covers
+the lock table only. Avoid `MDB_WRITEMAP` where storage is constrained.
+`MDB_NOLOCK` skips the table and requires external synchronization.
+
+Run `bin/check-full-disk` on Linux with Docker and a local LMDB library
+to exercise full opens, failed commits and recovery on a disposable tmpfs.
+
 #### Opening While Another Process Closes
 
 LMDB's last user of an environment destroys the mutexes in its lock file when it
@@ -701,6 +719,16 @@ LMDB forbids opening the same environment twice in one process: the second open 
 re-initialise the lock file under the first, and closing either releases locks
 the other relies on -- which also undoes the cross-process writer exclusion that
 conditional writes rest on.
+
+A second locked open of the same canonical lock path through this library
+raises `:konserve-lmdb/already-open`. Avoid hard links, bind mount aliases
+and independent bindings to the same environment in one process.
+
+Prefer `with-read-txn` and `with-write-txn`. Manual transactions also hold
+the environment open. Finish each exactly once on its owning thread before
+calling `close-env` there, or close will wait for that transaction indefinitely.
+Never park a core.async go block with an open transaction. A resumed block may
+run on another thread. Wrong-thread use leaves cleanup to the original owner.
 
 LMDB environments are thread-safe. You can share a single store across all threads. However:
 - Write transactions are serialized (one at a time)
