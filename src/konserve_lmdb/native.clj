@@ -7,7 +7,8 @@
    1. Simple API (lmdb-get, lmdb-put) - copies data, easy to use
    2. Zero-copy API (with-read-txn, get-segment) - no copies, requires txn management"
   (:require [coffi.mem :as mem]
-            [coffi.ffi :as ffi])
+            [coffi.ffi :as ffi]
+            [konserve-lmdb.lock-file :as lock-file])
   (:import [java.lang.foreign MemorySegment ValueLayout Arena]
            [java.nio ByteBuffer ByteOrder]
            [java.util.concurrent ConcurrentLinkedDeque]
@@ -339,12 +340,15 @@
                     {:rc rc :context context})))
   rc)
 
+(defn- found? [rc context]
+  (if (= rc MDB_NOTFOUND) false (zero? (check-rc rc context))))
+
 ;;; High-level API
 
 ;; LMDBEnv includes per-env pools to avoid cross-env use-after-free issues.
 ;; When an env is closed, its pools become unreachable and GC'd together.
 ;;
-;; `closed?` + `rw-lock` make close SAFE against in-flight work. `mdb_env_close` munmaps the
+;; `closed?` + `in-flight` make close SAFE against in-flight work. `mdb_env_close` munmaps the
 ;; data file and frees the MDB_env; LMDB's own docs are blunt about it:
 ;;
 ;;   "All transactions, databases, and cursors must already be closed before calling this
@@ -353,8 +357,8 @@
 ;;
 ;; A caller cannot honour that on our behalf: konserve's tiered read-through warm is
 ;; deliberately fire-and-forget, so writes are still in flight when the store is released. So
-;; the env enforces it — every native op holds the READ lock for the whole call, and close takes
-;; the WRITE lock, which cannot be granted until the last op has finished. (Measured before this
+;; the env counts each native op until it finishes. Close denies new operations
+;; and waits for the count to reach zero. (Measured before this
 ;; existed: a single store with unawaited async writes, closed once, SIGSEGV'd 5/5 in
 ;; mdb_txn_commit; awaiting the writes first, 0/5.)
 ;;
@@ -370,6 +374,15 @@
   [{:keys [^AtomicBoolean closed?]}]
   (and closed? (.get closed?)))
 
+(defn ^:no-doc leave! [{:keys [^AtomicLong in-flight]}]
+  (.decrementAndGet in-flight))
+
+(defn ^:no-doc enter! [{:keys [^AtomicBoolean closed? ^AtomicLong in-flight] :as env}]
+  (.incrementAndGet in-flight)
+  (when (.get closed?)
+    (leave! env)
+    (throw (ex-info "LMDB environment is closed" {:type :konserve-lmdb/env-closed}))))
+
 (defmacro with-env-op
   "Run `body` against a LIVE env, counted as in-flight for its whole duration.
 
@@ -378,11 +391,11 @@
    that use-after-munmap is what SIGSEGVs the JVM. An op arriving after close throws instead of
    dereferencing a freed `MDB_env`.
 
-   The flag is re-read AFTER the increment, and that ordering is the whole correctness argument:
+   The flag is read AFTER the increment, and that ordering is the whole correctness argument:
 
      * If we increment before close reads the counter, close sees us and waits. Safe.
      * If close reads zero and proceeds to free the env, then it must already have set `closed?`
-       (it sets the flag BEFORE draining) — so our re-read sees `true` and we throw without ever
+       (it sets the flag BEFORE draining) — so our read sees `true` and we throw without ever
        touching the env. Safe.
 
    Both writes are atomic, so one of those two orderings always holds; the pair cannot slip past
@@ -391,19 +404,9 @@
 
    Hold this across the WHOLE transaction (begin → commit/abort), never just the begin."
   [env & body]
-  `(let [env# ~env
-         ^AtomicBoolean closed# (:closed? env#)
-         ^AtomicLong in-flight# (:in-flight env#)]
-     (when (.get closed#)
-       (throw (ex-info "LMDB environment is closed" {:type :konserve-lmdb/env-closed})))
-     (.incrementAndGet in-flight#)
-     (try
-       ;; re-check AFTER announcing ourselves — see the ordering argument above
-       (when (.get closed#)
-         (throw (ex-info "LMDB environment is closed" {:type :konserve-lmdb/env-closed})))
-       ~@body
-       (finally
-         (.decrementAndGet in-flight#)))))
+  `(let [env# ~env]
+     (enter! env#)
+     (try ~@body (finally (leave! env#)))))
 
 (defn- get-pooled-mdb-val
   "Get an MDB_val struct from env's pool or allocate new."
@@ -464,9 +467,12 @@
    Use with get-segment for zero-copy reads.
    MUST call end-read-txn when done!"
   ^ReadTxn [{:keys [env-ptr] :as env}]
-  (with-pooled-ptr [holder env]
-    (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY holder) "mdb_txn_begin")
-    (->ReadTxn env (mem/read-address holder 0) (Arena/ofConfined))))
+  (enter! env)
+  (try
+    (with-pooled-ptr [holder env]
+      (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY holder) "mdb_txn_begin")
+      (->ReadTxn env (mem/read-address holder 0) (Arena/ofConfined)))
+    (catch Throwable t (leave! env) (throw t))))
 
 (defn end-read-txn
   "End a read transaction. Must be called after begin-read-txn.
@@ -474,15 +480,17 @@
    Closing the txn arena AFTER the abort invalidates every zero-copy segment
    handed out during the transaction, so a retained one raises
    IllegalStateException instead of reading unmapped pages."
-  [{:keys [txn-ptr ^Arena arena]}]
+  [{:keys [env txn-ptr ^Arena arena]}]
   (try
     (mdb-txn-abort txn-ptr)
-    (finally (when arena (.close arena)))))
+    (finally
+      (try (when arena (.close arena))
+           (finally (leave! env))))))
 
 (defmacro with-read-txn
   "Execute body with a read transaction. Zero-copy segments are valid within body.
 
-   The env read lock spans the WHOLE transaction -- begin through abort -- not
+   The in-flight claim spans the WHOLE transaction -- begin through abort -- not
    just the body. Holding it only for part of the transaction is worse than not
    holding it at all: the in-flight count drops back to zero while the read txn
    is still open, so `close-env` sees zero, munmaps, and both `mdb_txn_begin`
@@ -496,12 +504,11 @@
          (let [buf (segment->byte-buffer seg size)]
            (decode-from-buffer buf))))"
   [[txn-sym env] & body]
-  `(with-env-op ~env
-     (let [~txn-sym (begin-read-txn ~env)]
-       (try
-         ~@body
-         (finally
-           (end-read-txn ~txn-sym))))))
+  `(let [~txn-sym (begin-read-txn ~env)]
+     (try
+       ~@body
+       (finally
+         (end-read-txn ~txn-sym)))))
 
 (defn get-segment
   "Get value as MemorySegment within a read transaction. Zero-copy.
@@ -580,6 +587,31 @@
   "How often `open-env` retries the close race below before giving up."
   50)
 
+(defn- open-with-retry [path map-size flags]
+  (loop [attempt 1]
+    (let [r (try (open-env-once path map-size flags)
+                 (catch clojure.lang.ExceptionInfo e
+                   (let [{:keys [rc context]} (ex-data e)]
+                     (if (and (= rc EINVAL) (= context "mdb_txn_begin"))
+                       ::close-race
+                       (throw e)))))]
+      (cond
+        (not= r ::close-race) r
+
+        (< attempt open-attempts)
+        (do (Thread/sleep (long (+ attempt (rand-int (* 2 attempt)))))
+            (recur (inc attempt)))
+
+        :else
+        (throw (ex-info (str "Could not open the LMDB environment at " path ": its first "
+                             "transaction failed with EINVAL " open-attempts " times. "
+                             "That is LMDB's lock file caught mid-close by another "
+                             "process; retry the open.")
+                        {:type :konserve-lmdb/environment-open-race
+                         :rc EINVAL :path path :attempts open-attempts}))))))
+
+(defonce ^:private open-locks (atom #{}))
+
 (defn open-env
   "Open an LMDB environment. Returns LMDBEnv record.
 
@@ -615,27 +647,22 @@
   ;; is what makes the exported zero-copy read API (with-read-txn / get-segment) safe to
   ;; hold across a go-block park. It costs nothing.
   (let [flags (bit-or flags MDB_NOTLS)]
-    (loop [attempt 1]
-      (let [r (try (open-env-once path map-size flags)
-                   (catch clojure.lang.ExceptionInfo e
-                     (let [{:keys [rc context]} (ex-data e)]
-                       (if (and (= rc EINVAL) (= context "mdb_txn_begin"))
-                         ::close-race
-                         (throw e)))))]
-        (cond
-          (not= r ::close-race) r
-
-          (< attempt open-attempts)
-          (do (Thread/sleep (long (+ attempt (rand-int (* 2 attempt)))))
-              (recur (inc attempt)))
-
-          :else
-          (throw (ex-info (str "Could not open the LMDB environment at " path ": its first "
-                               "transaction failed with EINVAL " open-attempts " times. "
-                               "That is LMDB's lock file caught mid-close by another "
-                               "process; retry the open.")
-                          {:type :konserve-lmdb/environment-open-race
-                           :rc EINVAL :path path :attempts open-attempts})))))))
+    (if (pos? (bit-and flags MDB_NOLOCK))
+      (open-with-retry path map-size flags)
+      ;; Closing ANY descriptor for this inode drops this process's POSIX
+      ;; locks. Claim the canonical path before opening a reservation fd.
+      (let [file (.getCanonicalFile (if (zero? (bit-and flags MDB_NOSUBDIR))
+                                      (java.io.File. ^String path "lock.mdb")
+                                      (java.io.File. (str path "-lock"))))]
+        (when (contains? (first (swap-vals! open-locks conj file)) file)
+          (throw (ex-info "Share one LMDB environment per process"
+                          {:type :konserve-lmdb/already-open :path path})))
+        (try
+          (lock-file/reserve! file (pos? (bit-and flags MDB_RDONLY)))
+          (assoc (open-with-retry path map-size flags) :lock-file file)
+          (catch Throwable t
+            (swap! open-locks disj file)
+            (throw t)))))))
 
 (defn close-env
   "Close an LMDB environment. IDEMPOTENT, and it DRAINS in-flight operations first.
@@ -649,15 +676,16 @@
    inside to finish, and only then close. The compare-and-set also makes a double release
    harmless, instead of a second `mdb_env_close` on a freed env.
 
-   Setting the flag before draining is what bounds the wait: no new op can join, so the counter
-   is monotonically falling. Ops are native LMDB calls, so this is a short park, not a spin."
-  [{:keys [env-ptr arena ^AtomicBoolean closed? ^AtomicLong in-flight]}]
+   Once closed, new callers immediately drop their claim. A manual transaction
+   must be finished by its owner before closing the environment."
+  [{:keys [env-ptr arena lock-file ^AtomicBoolean closed? ^AtomicLong in-flight]}]
   (when (.compareAndSet closed? false true)
     (loop []
       (when (pos? (.get in-flight))
         (LockSupport/parkNanos 50000)   ; 50µs
         (recur)))
     (mdb-env-close env-ptr)
+    (when lock-file (swap! open-locks disj lock-file))
     ;; The env arena is Arena/ofShared, which must be closed explicitly --
     ;; otherwise every per-env native allocation is retained for the life of the
     ;; process. Safe here because the drain above has completed, and it has the
@@ -680,19 +708,24 @@
    LMDB only allows one write transaction at a time - concurrent calls block.
    MUST call commit-write-txn or abort-write-txn when done!"
   ^WriteTxn [{:keys [env-ptr] :as env}]
-  (with-pooled-ptr [holder env]
-    (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
-    (->WriteTxn env (mem/read-address holder 0))))
+  (enter! env)
+  (try
+    (with-pooled-ptr [holder env]
+      (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
+      (->WriteTxn env (mem/read-address holder 0)))
+    (catch Throwable t (leave! env) (throw t))))
 
 (defn commit-write-txn
   "Commit and close a write transaction."
-  [{:keys [txn-ptr]}]
-  (check-rc (mdb-txn-commit txn-ptr) "mdb_txn_commit"))
+  [{:keys [env txn-ptr]}]
+  (try (check-rc (mdb-txn-commit txn-ptr) "mdb_txn_commit")
+       (finally (leave! env))))
 
 (defn abort-write-txn
   "Abort and close a write transaction."
-  [{:keys [txn-ptr]}]
-  (mdb-txn-abort txn-ptr))
+  [{:keys [env txn-ptr]}]
+  (try (mdb-txn-abort txn-ptr)
+       (finally (leave! env))))
 
 (defmacro with-write-txn
   "Execute body within a write transaction. Commits on success, aborts on exception.
@@ -703,7 +736,7 @@
        (let [old-val (get-in-txn txn key-bytes decode-fn)]
          (put-in-txn txn key-bytes (encode new-val))))"
   [[txn-sym env] & body]
-  ;; The read lock spans the WHOLE transaction, not just the begin: close must not be able to
+  ;; The in-flight claim spans the WHOLE transaction, not just the begin: close must not be able to
   ;; munmap between our begin and our commit.
   ;;
   ;; `consumed?` is set BEFORE the commit call, not after. mdb_txn_commit FREES THE TRANSACTION
@@ -712,17 +745,16 @@
   ;; check-rc turns that into a throw, which used to land in the catch below and call
   ;; mdb_txn_abort on the freed handle. That double-free unlocks LMDB's writer mutex a second
   ;; time, so two threads run write transactions at once and corrupt the page allocator.
-  `(with-env-op ~env
-     (let [~txn-sym (begin-write-txn ~env)
-           consumed?# (volatile! false)]
-       (try
-         (let [result# (do ~@body)]
-           (vreset! consumed?# true)
-           (commit-write-txn ~txn-sym)
-           result#)
-         (catch Throwable t#
-           (when-not @consumed?# (abort-write-txn ~txn-sym))
-           (throw t#))))))
+  `(let [~txn-sym (begin-write-txn ~env)
+         consumed?# (volatile! false)]
+     (try
+       (let [result# (do ~@body)]
+         (vreset! consumed?# true)
+         (commit-write-txn ~txn-sym)
+         result#)
+       (catch Throwable t#
+         (when-not @consumed?# (abort-write-txn ~txn-sym))
+         (throw t#)))))
 
 ;;; Cursors
 
@@ -758,9 +790,7 @@
 (defmacro with-cursor-scope
   "Bind `arena` to a confined Arena and `key-val`/`data-val` to MDB_vals in it.
 
-   Deliberately confined rather than allocated from the env's arena the way
-   `lmdb-keys` does: the env arena is never freed, so per-query scanning against
-   it grows the process without bound. Allocate once per scan, not per step."
+   Allocate once per scan and release at the end of the scan."
   [[arena-sym key-val-sym data-val-sym] & body]
   `(with-open [~arena-sym (Arena/ofConfined)]
      (let [~key-val-sym  (mem/alloc-instance MDB_val ~arena-sym)
@@ -774,15 +804,10 @@
    and nil otherwise. After a true return, read the position with `read-mdb-val`
    on `key-val` / `data-val`.
 
-   Unlike `lmdb-keys`, this distinguishes MDB_NOTFOUND from a real error rather
-   than treating every non-zero rc as end-of-scan, which silently truncates."
+   Any other error propagates to avoid silently truncating scans."
   [cursor-ptr arena key-val data-val op ^bytes key-bytes]
   (when key-bytes (fill-mdb-val arena key-val key-bytes))
-  (let [rc (mdb-cursor-get cursor-ptr key-val data-val op)]
-    (cond
-      (zero? rc)           true
-      (= rc MDB_NOTFOUND)  false
-      :else                (do (check-rc rc "mdb_cursor_get") false))))
+  (found? (mdb-cursor-get cursor-ptr key-val data-val op) "mdb_cursor_get"))
 
 (defn compact-to!
   "Copy this environment to `path`, omitting free pages.
@@ -1029,9 +1054,7 @@
       (let [rc (with-pooled-vals env [key-val]
                  (fill-mdb-val scratch key-val key-bytes)
                  (mdb-del txn-ptr dbi key-val nil))]
-        (when (and (not (zero? rc)) (not= rc MDB_NOTFOUND))
-          (check-rc rc "mdb_del"))
-        (zero? rc)))))
+        (found? rc "mdb_del")))))
 
 (defn lmdb-get
   "Get a value by key. Returns byte array or nil if not found."
@@ -1137,61 +1160,30 @@
 
 (defn lmdb-keys
   "Return all keys in the database as a vector of byte arrays."
-  [{:keys [env-ptr dbi arena] :as env}]
-  (with-env-op env
-    ;; A CONFINED arena, not the env's shared one: the shared arena is never
-    ;; freed, so allocating from it here permanently grew the process on every
-    ;; call -- and this is konserve's GC enumeration path. The MDB_vals still
-    ;; need stable memory across the cursor loop, which a confined arena scoped
-    ;; to the whole loop provides.
-    (with-open [^Arena scratch (Arena/ofConfined)]
-      (let [arena scratch
-            txn-ptr-holder (mem/alloc-instance ::mem/pointer arena)]
-        (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY txn-ptr-holder) "mdb_txn_begin")
-        (let [txn-ptr (mem/read-address txn-ptr-holder 0)]
-          (try
-            (let [cursor-holder (mem/alloc-instance ::mem/pointer arena)]
-              (check-rc (mdb-cursor-open txn-ptr dbi cursor-holder) "mdb_cursor_open")
-              (let [cursor-ptr (mem/read-address cursor-holder 0)
-                    key-val (mem/alloc-instance MDB_val arena)
-                    data-val (mem/alloc-instance MDB_val arena)]
-                (try
-                  (loop [keys []
-                         op MDB_FIRST]
-                    (let [rc (mdb-cursor-get cursor-ptr key-val data-val op)]
-                      (if (zero? rc)
-                        (recur (conj keys (read-mdb-val key-val)) MDB_NEXT)
-                        keys)))
-                  (finally
-                    (mdb-cursor-close cursor-ptr)))))
-            (finally
-              (mdb-txn-abort txn-ptr))))))))
+  [env]
+  (with-read-txn [txn env]
+    (with-cursor [cursor txn]
+      (with-cursor-scope [arena key-val data-val]
+        (loop [ks [] op MDB_FIRST]
+          (if (cursor-get! cursor arena key-val data-val op nil)
+            (recur (conj ks (read-mdb-val key-val)) MDB_NEXT)
+            ks))))))
 
 (defn lmdb-multi-get
-  "Get multiple values by keys. Returns map of key-bytes -> val-bytes.
-   Only includes keys that were found."
-  [{:keys [env-ptr dbi] :as env} keys-bytes]
-  (with-env-op env
-    (if (empty? keys-bytes)
-      {}
-      (let [txn-ptr (with-pooled-ptr [holder env]
-                      (check-rc (mdb-txn-begin env-ptr nil MDB_RDONLY holder) "mdb_txn_begin")
-                      (mem/read-address holder 0))]
-        (do
-          ;; Use confined arena for all key data in this batch - freed when scope exits
-          (with-open [scratch (Arena/ofConfined)]
-            (try
-              (with-pooled-vals env [key-val data-val]
-                (reduce (fn [acc key-bytes]
-                          (fill-mdb-val scratch key-val key-bytes)
-                          (let [rc (mdb-get txn-ptr dbi key-val data-val)]
-                            (if (zero? rc)
-                              (assoc acc key-bytes (read-mdb-val data-val))
-                              acc)))
-                        {}
-                        keys-bytes))
-              (finally
-                (mdb-txn-abort txn-ptr)))))))))
+  "Return a map of key bytes to value bytes, omitting absent keys."
+  [{:keys [dbi] :as env} keys-bytes]
+  (if (empty? keys-bytes)
+    (with-env-op env {})
+    (with-read-txn [txn env]
+      (with-open [scratch (Arena/ofConfined)]
+        (with-pooled-vals env [key-val data-val]
+          (reduce (fn [acc key-bytes]
+                    (fill-mdb-val scratch key-val key-bytes)
+                    (let [rc (mdb-get (:txn-ptr txn) dbi key-val data-val)]
+                      (if (found? rc "mdb_get")
+                        (assoc acc key-bytes (read-mdb-val data-val))
+                        acc)))
+                  {} keys-bytes))))))
 
 (defn lmdb-multi-put
   "Put multiple key-value pairs in a single transaction.
@@ -1222,30 +1214,16 @@
 (defn lmdb-multi-del
   "Delete multiple keys in a single transaction.
    Returns map of key-bytes -> existed? (true if was deleted)."
-  [{:keys [env-ptr dbi] :as env} keys-bytes]
+  [{:keys [dbi] :as env} keys-bytes]
   (if (empty? keys-bytes)
     {}
-    (with-env-op env
-      (let [txn-ptr (with-pooled-ptr [holder env]
-                      (check-rc (mdb-txn-begin env-ptr nil 0 holder) "mdb_txn_begin")
-                      (mem/read-address holder 0))
-            consumed? (volatile! false)]
-        (do
-          ;; Use confined arena for all key data in this batch - freed when scope exits
-          (with-open [scratch (Arena/ofConfined)]
-            (try
-              (let [results (reduce (fn [acc key-bytes]
-                                      (let [key-val (make-mdb-val scratch key-bytes)
-                                            rc (mdb-del txn-ptr dbi key-val nil)]
-                                        (assoc acc key-bytes (zero? rc))))
-                                    {}
-                                    keys-bytes)]
-                (vreset! consumed? true)
-                (check-rc (mdb-txn-commit txn-ptr) "mdb_txn_commit")
-                results)
-              (catch Throwable t
-                (when-not @consumed? (mdb-txn-abort txn-ptr))
-                (throw t)))))))))
+    (with-write-txn [txn env]
+      (with-open [scratch (Arena/ofConfined)]
+        (reduce (fn [acc key-bytes]
+                  (let [key-val (make-mdb-val scratch key-bytes)
+                        rc (mdb-del (:txn-ptr txn) dbi key-val nil)]
+                    (assoc acc key-bytes (found? rc "mdb_del"))))
+                {} keys-bytes)))))
 
 (comment
   ;; Usage example

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Run in a disposable JVM. The only filesystem we fill is a private 8 MiB tmpfs.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+classpath=$(clojure -Spath)
+IFS=: read -ra paths <<<"$classpath"
+mounts=(-v "$PWD/src:/src:ro")
+for path in "${paths[@]}"; do
+  if [[ $path == *.jar ]]; then mounts+=(-v "$path:/jars/${path##*/}:ro"); fi
+done
+lib=${KONSERVE_LMDB_LIB:-/usr/lib/$(uname -m)-linux-gnu/liblmdb.so.0}
+test -f "$lib"
+docker run --rm -i --ulimit core=0 --network none --memory=680m --cpus=1 \
+  --tmpfs /probe:size=8m "${mounts[@]}" -v "$lib:/liblmdb.so.0:ro" \
+  -e KONSERVE_LMDB_LIB=/liblmdb.so.0 --entrypoint java \
+  "${JAVA_IMAGE:-clojure:temurin-25-tools-deps-trixie-slim}" \
+  -XX:TieredStopAtLevel=1 -Xmx400m --enable-native-access=ALL-UNNAMED -cp '/src:/jars/*' clojure.main - <<'CLJ'
+(require '[konserve-lmdb.native :as n])
+(def fill (java.io.File. "/probe/fill"))
+(defn exhaust! []
+  (try (with-open [s (java.io.FileOutputStream. fill)]
+         (.write s (byte-array 8388608)))
+       (catch java.io.IOException _))
+  (assert (zero? (.getUsableSpace fill))))
+(defn error [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (ex-data e))))
+(def path "/probe/env")
+(assert (.mkdir (java.io.File. path)))
+(exhaust!)
+(doseq [[p flags] [[path 0] ["/probe/single" n/MDB_NOSUBDIR]]]
+  (let [failure (error #(n/close-env (n/open-env p :flags flags)))]
+    (println :full-open failure)
+    (assert (= :konserve-lmdb/lock-capacity (:type failure)))))
+(assert (.delete fill))
+(def key1 (byte-array [1]))
+(def value (byte-array [42]))
+(let [env (n/open-env path)]
+  (try
+    (n/lmdb-put env key1 value)
+    (exhaust!)
+    (let [failure (error #(n/lmdb-put env key1 (byte-array 65536)))]
+      (println :full-commit failure)
+      (assert (= 28 (:rc failure))))
+    (assert (= [42] (vec (n/lmdb-get env key1))))
+    (assert (.delete fill))
+    (n/lmdb-put env key1 (byte-array [43]))
+    (finally (n/close-env env))))
+;; A sparse file of the expected length is not sufficient, even for readers.
+(let [f (java.io.File. path "lock.mdb") size (.length f)]
+  (assert (.delete f))
+  (with-open [file (java.io.RandomAccessFile. f "rw")] (.setLength file size))
+  (exhaust!)
+  (assert (= :konserve-lmdb/lock-capacity (:type (error #(n/close-env (n/open-env path :flags n/MDB_RDONLY))))))
+  (assert (.delete fill)))
+(let [env (n/open-env path :flags n/MDB_RDONLY)]
+  (try (assert (= [43] (vec (n/lmdb-get env key1))))
+       (finally (n/close-env env))))
+;; Consume the remaining space *between* reservation and native open.
+;; No logical length was set by the reservation. LMDB must still initialize
+;; its mutexes and serve a read without faulting a fresh unbacked page.
+(let [f (java.io.File. path "lock.mdb")
+      reserve konserve-lmdb.lock-file/reserve!]
+  (assert (.delete f))
+  (with-redefs [konserve-lmdb.lock-file/reserve!
+                (fn [file ro?]
+                  (reserve file ro?)
+                  (assert (zero? (.length f)))
+                  (exhaust!))]
+    (let [env (n/open-env path :flags n/MDB_RDONLY)]
+      (try (assert (= [43] (vec (n/lmdb-get env key1))))
+           (finally (n/close-env env))))))
+(println :recovered)
+CLJ
