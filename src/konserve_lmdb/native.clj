@@ -377,14 +377,18 @@
   [{:keys [^AtomicBoolean closed?]}]
   (and closed? (.get closed?)))
 
-(defn ^:no-doc leave! [{:keys [^AtomicLong in-flight]}]
-  (.decrementAndGet in-flight))
+(defmacro ^:no-doc enter! [env]
+  `(let [env# ~env
+         ^AtomicBoolean closed# (:closed? env#)
+         ^AtomicLong active# (:in-flight env#)]
+     (.incrementAndGet active#)
+     (when (.get closed#)
+       (.decrementAndGet active#)
+       (throw (ex-info "LMDB environment is closed" {:type :konserve-lmdb/env-closed})))
+     active#))
 
-(defn ^:no-doc enter! [{:keys [^AtomicBoolean closed? ^AtomicLong in-flight] :as env}]
-  (.incrementAndGet in-flight)
-  (when (.get closed?)
-    (leave! env)
-    (throw (ex-info "LMDB environment is closed" {:type :konserve-lmdb/env-closed}))))
+(defn- leave! [env]
+  (.decrementAndGet ^AtomicLong (:in-flight env)))
 
 (defmacro with-env-op
   "Run `body` against a LIVE env, counted as in-flight for its whole duration.
@@ -407,9 +411,8 @@
 
    Hold this across the WHOLE transaction (begin → commit/abort), never just the begin."
   [env & body]
-  `(let [env# ~env]
-     (enter! env#)
-     (try ~@body (finally (leave! env#)))))
+  `(let [^AtomicLong active# (enter! ~env)]
+     (try ~@body (finally (.decrementAndGet active#)))))
 
 (defn- get-pooled-mdb-val
   "Get an MDB_val struct from env's pool or allocate new."
