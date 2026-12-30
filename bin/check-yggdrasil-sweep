@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Check optional dispatch without accessing ZFS. Keep direct linking off for the fixture.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+for v in 0.2.20 0.3.53 0.4.65 0.5.74; do
+  kind=current
+  case "$v" in 0.2.*|0.3.*) kind=legacy ;; esac
+  echo "Testing Yggdrasil $v ($kind)"
+  clojure -Srepro -Sdeps "{:deps {org.replikativ/yggdrasil {:mvn/version \"$v\"}}
+                          :paths [\"src\" \"src-yggdrasil\" \"test-yggdrasil\"]}" \
+    -J--enable-native-access=ALL-UNNAMED -J-Dsweep.contract="$kind" -M -e '
+      (require (quote konserve-lmdb.sweep-test))
+      (let [r (clojure.test/run-tests (quote konserve-lmdb.sweep-test))]
+        (shutdown-agents)
+        (when-not (and (pos? (:pass r)) (clojure.test/successful? r))
+          (System/exit 1)))'
+done

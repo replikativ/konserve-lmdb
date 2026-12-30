@@ -32,6 +32,9 @@ jobs:
             # Guard against a false green (e.g. a REPL from a missing alias): require assertions.
             grep -Eq "[1-9][0-9]* assertions" /tmp/test.out
           no_output_timeout: 5m
+      - run:
+          name: Check optional Yggdrasil sweep contracts without ZFS
+          command: bash bin/check-yggdrasil-sweep
       - save_cache:
           key: deps-{{ checksum "deps.edn" }}
           paths:
