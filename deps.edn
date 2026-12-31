@@ -4,8 +4,8 @@
         ;; 0.9.372 is where `:meta-all` landed -- the whole-batch annotation this
         ;; store reads to skip the old-metadata read on immutable batches, plus
         ;; the disjoint-keys guard that makes a misbuilt per-key map raise.
-        org.replikativ/konserve {:mvn/version "0.9.429"}
-        ;; Used directly, so named here. konserve 0.9.429 needs 0.1.45 or later,
+        org.replikativ/konserve {:mvn/version "0.9.430"}
+        ;; Used directly, so named here. konserve 0.9.430 needs 0.1.45 or later,
         ;; and a lower version here would win over konserve's own.
         org.replikativ/boring {:mvn/version "0.1.46"}
         org.suskalo/coffi {:mvn/version "1.0.615"}}
