@@ -310,17 +310,18 @@
             fresh (mapv #(vector :fresh %) (range 5))
             _ (doseq [kk fresh] (k/assoc store kk {:k kk} {:sync? true}))
             pages (atom [])
-            batches (atom [])
+            conditional-deletes (atom 0)
             key-page k/key-page
-            batch-dissoc k/batch-dissoc
+            dissoc k/dissoc
             ctx (str "versioned? " versioned? " sync? " sync?)
             deleted (with-redefs [k/keys (fn [& _] (throw (ex-info "full listing" {})))
                                   k/key-page (fn [store cursor opts]
                                                (swap! pages conj (:limit opts))
                                                (key-page store cursor opts))
-                                  k/batch-dissoc (fn [store ks opts]
-                                                   (swap! batches conj (count ks))
-                                                   (batch-dissoc store ks opts))]
+                                  k/dissoc (fn [store k opts]
+                                             (when (:expected-revision opts)
+                                               (swap! conditional-deletes inc))
+                                             (dissoc store k opts))]
                       (if sync?
                         (gc/sweep! store roots cutoff 4 {:sync? true :page-size 3})
                         (let [r (async/<!! (gc/sweep! store roots cutoff 4 {:page-size 3}))]
@@ -330,5 +331,4 @@
         (is (= (into roots fresh) (set (map :key (k/keys store {:sync? true})))) ctx)
         (is (<= 10 (count @pages)) (str "28 keys in pages of 3 -- " ctx))
         (is (every? #{3} @pages) ctx)
-        (is (seq @batches) (str "deleted through batch-dissoc -- " ctx))
-        (is (every? #(<= % 4) @batches) ctx)))))
+        (is (= (count deleted) @conditional-deletes) ctx)))))

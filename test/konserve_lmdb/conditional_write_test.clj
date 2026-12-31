@@ -97,8 +97,41 @@
       (let [store (connect dir :versioned? true)]
         (try
           (is (= :machine (k/conditional-write-domain store)))
+          (is (k/conditional-dissoc? store))
           (conditional-write-compliance-test store)
           (finally (s/release-store store)))))))
+
+(deftest conditional-delete-keeps-a-newer-value-test
+  (testing "another writer starts after a conditional delete has read the key and
+            before it deletes. The read is part of the write transaction, so the
+            writer waits for the commit and its value survives."
+    (doseq [versioned? modes
+            sync? [true false]]
+      (testing (str "versioned? " versioned? ", sync? " sync?)
+        (with-dir [dir]
+          (let [store (connect dir :versioned? versioned?)
+                current-entry-in-txn @#'s/current-entry-in-txn
+                other (atom nil)]
+            (try
+              (k/assoc store :k :read {:sync? true})
+              (let [rev (k/revision store :k {:sync? true})
+                    deleting (delay (k/dissoc store :k {:sync? sync? :expected-revision rev}))]
+                (with-redefs-fn {#'s/current-entry-in-txn
+                                 (fn [& args]
+                                   (let [cur (apply current-entry-in-txn args)]
+                                     (when (compare-and-set! other nil :started)
+                                       (reset! other (future (k/update-in store [:k] (constantly :newer)
+                                                                          {:sync? true})))
+                                       (is (= ::waiting (deref @other 200 ::waiting))))
+                                     cur))}
+                  #(is (true? (if sync? @deleting (<!! @deleting)))))
+                (is (= [nil :newer] (deref @other 30000 ::timeout)) "written after the delete")
+                (is (= :newer (k/get store :k nil {:sync? true})))
+                (is (= :konserve/revision-mismatch
+                       (outcome #(k/dissoc store :k {:sync? sync? :expected-revision rev})))
+                    "and the revision that was deleted does not delete it"))
+              (is (= :newer (k/get store :k nil {:sync? true})))
+              (finally (s/release-store store)))))))))
 
 (deftest invalid-tokens-fail-closed-test
   (testing "any :expected-revision that is not the stored token or `absent` is
@@ -111,17 +144,23 @@
         (with-dir [dir]
           (let [store (connect dir :versioned? versioned?)
                 opts {:sync? sync? :expected-revision token}
+                ;; konserve refuses `false` itself, before the store sees it.
+                refusal (if (false? token)
+                          :konserve/invalid-expected-revision
+                          :konserve/revision-mismatch)
                 ran (atom 0)]
             (try
               (k/assoc store :head :original {:sync? true})
-              (is (= :konserve/revision-mismatch
+              (is (= refusal
                      (outcome #(k/assoc store :head :replacement opts))))
-              (is (= :konserve/revision-mismatch
+              (is (= refusal
                      (outcome #(k/update-in store [:head] (fn [_] (swap! ran inc) :replacement) opts))))
               (is (zero? @ran) "a refused update does not run the caller's function")
+              (is (= refusal
+                     (outcome #(k/dissoc store :head opts))))
               (is (= :original (k/get store :head nil {:sync? true})))
               (testing "and on a missing key it creates nothing"
-                (is (= :konserve/revision-mismatch
+                (is (= refusal
                        (outcome #(k/assoc store :missing :x opts))))
                 (is (false? (k/exists? store :missing {:sync? true}))))
               (finally (s/release-store store)))))))))
@@ -251,7 +290,7 @@
                            :existing {:sync? true})
               (is (= :konserve/revision-unavailable (outcome #(k/revision store :k {:sync? true}))))
               (when (some? bad)
-                (is (= :konserve/revision-unavailable
+                (is (= (if (false? bad) :konserve/invalid-expected-revision :konserve/revision-unavailable)
                        (outcome #(k/assoc store :k :replacement {:sync? true :expected-revision bad})))
                     "the stored non-token does not match the same value supplied"))
               (is (= :existing (k/get store :k nil {:sync? true})))
@@ -262,7 +301,7 @@
         (try
           (s/put store :k (boring/encode {:meta {:revision false} :value :existing}))
           (is (= :konserve/revision-unavailable
-                 (outcome #(k/assoc store :k :replacement {:sync? true :expected-revision false}))))
+                 (outcome #(p/-assoc-in store [:k] identity :replacement {:sync? true :expected-revision false}))))
           (finally (s/release-store store)))))))
 
 (deftest direct-api-unversioned-interleaving-test
@@ -395,6 +434,7 @@
                        :konserve/with-revision-unsupported}]
         (try
           (is (nil? (k/conditional-write-domain store)))
+          (is (false? (k/conditional-dissoc? store)))
           (k/assoc store :k {:a 1} {:sync? true})
           (doseq [sync? [true false]
                   :let [o {:sync? sync?}]]
@@ -416,7 +456,9 @@
               (testing "the backend refuses too, not only konserve core"
                 (is (refused? (outcome #(p/-get-in store [:k] nil (assoc o :with-revision? true)))))
                 (is (refused? (outcome #(p/-revision store :k o))))
-                (is (refused? (outcome #(p/-assoc-in store [:n] identity 1 (assoc o :expected-revision k/absent))))))))
+                (is (refused? (outcome #(p/-assoc-in store [:n] identity 1 (assoc o :expected-revision k/absent)))))
+                (is (refused? (outcome #(p/-dissoc store :k (assoc o :expected-revision "any")))))
+                (is (true? (k/exists? store :k {:sync? true}))))))
           (finally (s/release-store store)))))))
 
 (defn- make-v1-env!
@@ -441,6 +483,7 @@
         (try
           (is (= :v1 (:key-format store)))
           (is (nil? (k/conditional-write-domain store)))
+          (is (false? (k/conditional-dissoc? store)))
           (doseq [sync? [true false]
                   :let [o {:sync? sync?}]]
             (is (refused? (outcome #(k/revision store :old o))))

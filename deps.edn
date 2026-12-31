@@ -4,11 +4,10 @@
         ;; 0.9.372 is where `:meta-all` landed -- the whole-batch annotation this
         ;; store reads to skip the old-metadata read on immutable batches, plus
         ;; the disjoint-keys guard that makes a misbuilt per-key map raise.
-        org.replikativ/konserve {:mvn/version "0.9.417"}
-        ;; PINNED AHEAD of what konserve pulls in: 0.1.14 is the release where
-        ;; `decode` accepts a ByteSource, which is what lets this store read
-        ;; LMDB's mapping without copying. konserve 0.9.369 still pins 0.1.13.
-        org.replikativ/boring {:mvn/version "0.1.17"}
+        org.replikativ/konserve {:mvn/version "0.9.429"}
+        ;; Used directly, so named here. konserve 0.9.429 needs 0.1.45 or later,
+        ;; and a lower version here would win over konserve's own.
+        org.replikativ/boring {:mvn/version "0.1.46"}
         org.suskalo/coffi {:mvn/version "1.0.615"}}
 
  :aliases
@@ -28,14 +27,11 @@
 
   ;; Optional datahike integration (EXPERIMENTAL): an ordered-attribute secondary
   ;; index backed by this store's order-preserving keys. Provided dep, never
-  ;; forced on users. datahike (feature/boring-wire) pins konserve 0.9.372 -- the
-  ;; same as here, so no konserve override -- and boring 0.1.21, AHEAD of this
-  ;; repo's 0.1.17, so pin boring up to datahike's to share one classpath.
+  ;; forced on users.
   :datahike {:extra-paths ["test" "src-datahike" "test-datahike"]
              :extra-deps {org.replikativ/datahike {:local/root "../datahike"}
                           nrepl/nrepl {:mvn/version "1.3.0"}
                           cider/cider-nrepl {:mvn/version "0.50.2"}}
-             :override-deps {org.replikativ/boring {:mvn/version "0.1.21"}}
              :jvm-opts ["--enable-native-access=ALL-UNNAMED"
                         "-Dclojure.compiler.direct-linking=true"]}
 

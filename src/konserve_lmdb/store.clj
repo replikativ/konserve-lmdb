@@ -928,7 +928,9 @@
   (comp (map (fn [[^bytes kb meta]]
                {:key (decode-key key-format kb)
                 :type (or (:type meta) :edn)
-                :last-write (:last-write meta)}))
+                :last-write (:last-write meta)
+                ;; `konserve.gc/sweep!` deletes the key only while it holds this.
+                :revision (:revision meta)}))
         ;; Internal append-log entry keys are an implementation
         ;; detail of the append log, not store contents.
         (remove #(and (uuid? (:key %))
@@ -1057,12 +1059,13 @@
                       {:type :konserve/with-revision-unsupported})))))
 
 (defn- check-expected-revision!
-  "Reject the write unless the stored revision is the one the caller expects.
+  "Reject the write or delete unless the stored revision is the one the caller
+   expects.
 
    Called INSIDE the write transaction, which is what makes this a genuine
    compare-and-set rather than a check that a concurrent writer can slip past:
    LMDB serialises write transactions across every process using the environment,
-   so the comparison and the put are one step at `:machine` reach.
+   so the comparison and the put or delete are one step at `:machine` reach.
 
    `cur` is the key's current entry from `current-entry-in-txn`, nil when absent.
    Any `expected-revision` other than `konserve.core/absent` or the stored token
@@ -1143,6 +1146,11 @@
                    (or (entry-revision this cur)
                        (throw (revision-unavailable key)))
                    kd/absent))))
+
+  p/PConditionalDelete
+  ;; Where writes are fenced, `-dissoc` is too: the same check in the same kind of
+  ;; transaction.
+  (-supports-conditional-delete? [this] (nil? (no-domain-reason this)))
 
   p/PEDNKeyValueStore
   (-exists? [this key opts]
@@ -1285,17 +1293,33 @@
                          [[old-value new-value] (:revision new-meta)]
                          [old-value new-value])))))))
 
-  (-dissoc [_ key opts]
+  (-dissoc [this key opts]
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
-                 (if versioned?
+                 (refuse-without-domain! this opts true)
+                 (cond
+                   ;; Compared and deleted in ONE write transaction. A versioned
+                   ;; key that is already absent gets no tombstone.
+                   (contains? opts :expected-revision)
+                   (let [key-bytes (encode-key key-format key)]
+                     (n/with-write-txn [txn env]
+                       (let [cur (current-entry-in-txn this txn key key-bytes)]
+                         (check-expected-revision! this key (:expected-revision opts) cur)
+                         (when cur
+                           (if versioned?
+                             (v/delete! txn key (next-sequence! txn))
+                             (n/del-in-txn txn key-bytes)))
+                         (some? cur))))
+
+                   versioned?
                    ;; A tombstone, not a removal: a pin taken before this must
                    ;; still see the value, so the entry is added rather than
                    ;; deleted. GC collects it once no live pin can reach it.
                    (n/with-write-txn [txn env]
                      (v/delete! txn key (next-sequence! txn))
                      true)
-                   (n/lmdb-del env (encode-key key-format key))))))
+
+                   :else (n/lmdb-del env (encode-key key-format key))))))
 
   p/PMultiKeySupport
   (-supports-multi-key? [_] true)

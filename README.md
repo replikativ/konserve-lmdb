@@ -122,7 +122,7 @@ For API usage (assoc, get, multi-assoc, keys, etc.), see the [konserve documenta
 - **Lock-free operations**: LMDB provides MVCC, no application-level locking needed
 - **Multi-key operations**: Atomic bulk operations supported
 - **Efficient key enumeration**: `keys` uses metadata-only decoding for GC efficiency
-- **Conditional writes**: `:expected-revision` on `assoc`/`assoc-in`/`update-in`, see below
+- **Conditional writes and deletes**: `:expected-revision` on `assoc`/`assoc-in`/`update-in`/`dissoc`, see below
 
 #### Conditional writes (`:expected-revision`)
 
@@ -136,7 +136,15 @@ compares and the put it guards.
   (k/assoc store :head (next-head v) {:sync? true :expected-revision rev}))
 
 (k/assoc store :head init {:sync? true :expected-revision k/absent}) ; create only
+
+(k/dissoc store :head {:sync? true :expected-revision rev}) ; only while it holds rev
 ```
+
+A conditional `dissoc` compares and deletes in one write transaction in the same
+way. `konserve.gc/sweep!` uses it to keep a key that is written again after the
+sweep listed it. Each such delete is a transaction of its own, where a batch delete
+puts many keys in one, so a sweep makes more commits, each with its own sync unless
+the store was opened with `MDB_NOSYNC`.
 
 - **Domain `:machine`.** LMDB's writer lock lives in its lock file, so the fence
   holds against every process that opens the environment on this host -- one
@@ -957,10 +965,10 @@ The store implements all standard konserve protocols:
 - `PBinaryKeyValueStore` - bassoc, bget
 - `PKeyIterable` - keys enumeration
 - `PKeyPage` - bounded key-metadata pages, so `konserve.gc/sweep!` never lists the whole store
-- `PBatchDelete` - non-atomic batch deletion in bounded write transactions (`k/batch-dissoc`, used by `sweep!`)
+- `PBatchDelete` - non-atomic batch deletion in bounded write transactions (`k/batch-dissoc`, used by `sweep!` for keys without a revision)
 - `PMultiKeyEDNValueStore` - multi-get, multi-assoc, multi-dissoc
 - `PLockFreeStore` - indicates MVCC-based concurrency
-- `PConditionalWrite`, `PSelfConditionalWrite` - `:expected-revision`, domain `:machine`
+- `PConditionalWrite`, `PSelfConditionalWrite`, `PConditionalDelete` - `:expected-revision`, domain `:machine`
 
 ## Experimental namespaces
 

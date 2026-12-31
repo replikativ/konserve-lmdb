@@ -41,6 +41,7 @@
             is its own to provide rather than inherited."
     (is (= :machine (k/conditional-write-domain *test-store*))
         "LMDB serialises write transactions across processes on this host")
+    (is (k/conditional-dissoc? *test-store*) "the contract must not pass by refusing deletes")
     (conditional-write-compliance-test *test-store*)))
 
 (deftest lmdb-concurrent-fenced-counter-test
