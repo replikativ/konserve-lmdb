@@ -52,6 +52,15 @@
                (conj out x) (conj seen x)))
       out)))
 
+(def ^:private deletion-list?
+  ;; 0.4 changed the meaning of the positional argument before 0.5
+  ;; introduced SweepContract. A missing guard alone cannot identify the
+  ;; old API. Require its exact declaration and refuse missing metadata.
+  (and (not (ns-resolve 'yggdrasil.protocols 'SweepContract))
+       (not (ns-resolve 'yggdrasil.types 'deleted-snapshot-ids))
+       (= '([this snapshot-ids] [this snapshot-ids opts])
+          (:arglists (meta #'p/gc-sweep!)))))
+
 (declare ->ZfsBranchSystem)
 
 (defn- all-commits
@@ -71,7 +80,7 @@
   (system-type [_] :konserve-lmdb-zfs)
   (capabilities [_]
     ;;                    snap branch graph merge overlay watch gc addr commit
-    (t/->Capabilities     true true  true  false false  false true true true))
+    (t/->Capabilities     true true true false false false deletion-list? true true))
 
   p/Snapshotable
   (snapshot-id [this] (:head (read-log (store-of this))))
@@ -166,29 +175,33 @@
       this))
 
   p/Addressable
-  (working-path [this] (fork/store-path backend (fork-name this branch)))
+  (working-path [this] (fork/store-path backend (fork-name this branch))))
 
-  p/GarbageCollectable
-  (gc-roots [this]
-    (->> (p/branches this)
-         (map (fn [b] (:head (read-log (store-of (assoc this :branch (clojure.core/name b)))))))
-         (remove nil?)
-         set))
-  (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this snapshot-ids _opts]
-    ;; Reclaim a candidate wherever it lives -- snapshots on a non-current branch
-    ;; would otherwise leak. A snapshot that is still a live fork's origin refuses
-    ;; to destroy (ZFS keeps its blocks); we skip it, which is correct.
-    (let [want (set (map str snapshot-ids))
-          reclaimed (atom 0)]
-      (doseq [b (p/branches this)
-              :let [bn (fork-name this (clojure.core/name b))]
-              tag (fork/snapshots backend bn)
-              :when (contains? want (str tag))]
-        (try (fork/destroy-snapshot! backend bn (str tag))
-             (swap! reclaimed inc)
-             (catch Exception _)))
-      {:system-id system-name :reclaimed @reclaimed})))
+;; Keep the optional deletion-list adapter off retention classpaths,
+;; including direct protocol calls that bypass the coordinator.
+(when deletion-list?
+  (extend-type ZfsBranchSystem
+    p/GarbageCollectable
+    (gc-roots [this]
+      (->> (p/branches this)
+           (map (fn [b] (:head (read-log (store-of (assoc this :branch (name b)))))))
+           (remove nil?)
+           set))
+    (gc-sweep!
+      ([this ids] (p/gc-sweep! this ids nil))
+      ([{:keys [backend system-name] :as this} ids opts]
+       (let [want (set (map str ids))
+             reclaimed (atom 0)]
+         (when-not (:dry-run? opts)
+           (doseq [b (p/branches this)
+                   :let [bn (fork-name this (name b))]
+                   tag (fork/snapshots backend bn)
+                   :when (contains? want (str tag))]
+             ;; A live clone origin can refuse destruction. Propagate
+             ;; the failure so a coordinator cannot record success.
+             (fork/destroy-snapshot! backend bn (str tag))
+             (swap! reclaimed inc)))
+         {:system-id system-name :reclaimed @reclaimed})))))
 
 ;; ---------------------------------------------------------------------------
 ;; Lifecycle + entry helpers (the compliance fixture uses these).

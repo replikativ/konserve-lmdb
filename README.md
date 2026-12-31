@@ -973,6 +973,13 @@ deps.edn aliases so their dependencies stay opt-in. Their APIs may change.
 | `konserve-lmdb.pss` | A boring tag-registry carrying [persistent-sorted-set](https://github.com/replikativ/persistent-sorted-set) (and datahike) handlers, to pass as `:registry` — so a PSS can be stored and navigated in place. | `:yggdrasil` |
 | `konserve-lmdb.yggdrasil` | A [yggdrasil](https://github.com/replikativ/yggdrasil) adapter that maps its clone=branch model onto ZFS forks, turning a store into a branchable, durable history. | `:yggdrasil` |
 
+The ZFS adapter opts out of coordinated collection on Yggdrasil releases
+that pass IDs to **retain**. Direct sweep calls are unavailable there too.
+The older deletion-list protocol remains available for legacy callers.
+A dry run leaves snapshots intact. Run `bash bin/check-yggdrasil-sweep`
+to exercise both contracts using a simulated snapshot inventory.
+This test requires no mounts or ZFS privileges.
+
 These are not required for normal use and are not on the default classpath.
 
 ## Development
